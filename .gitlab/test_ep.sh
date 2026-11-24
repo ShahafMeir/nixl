@@ -116,6 +116,7 @@ fi
     export UCX_TLS=^rc_gda
     "${VLLM_PYTHON}" runtime/ep/tests/elastic/test_afd.py
     "${VLLM_PYTHON}" runtime/ep/tests/elastic/test_afd_fp8.py
+    "${VLLM_PYTHON}" runtime/ep/tests/elastic/test_afd_sizing.py
 )
 
 echo "==== nixl_ep elastic tests done ===="

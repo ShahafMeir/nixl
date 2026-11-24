@@ -74,6 +74,13 @@ struct CompletionUsageState {
     unsigned long long combined_consumed;
 };
 
+// AFD endpoints share the active positions; logical experts are assigned to FFNs in roster order.
+struct AFDTopology {
+    int num_ffn_ranks;
+    ScaleupMask attention_mask, ffn_mask;
+    int ffn_ranks[kNumMaxScaleupRanksCap];
+};
+
 // Device-resident topology descriptor (`EPTopology`): written by the host between launches, read by every adaptive kernel block at entry
 // The active ranks are the product of the active domains (`scaleout_mask`, bit d) and the active positions of a domain
 // (`scaleup_mask`, bit k): rank (d, k) takes part iff both bits are set; `num_scaleout_ranks` / `num_scaleup_ranks`
@@ -93,6 +100,7 @@ struct alignas(128) EPTopology {
     ScaleupMask scaleup_mask;
     // The transport context (memory views, p2p pointers, channels): loaded from here, so a change of peers needs no re-capture
     const nixl::NIXLDeviceContext* transport;
+    const AFDTopology *afd;
     CompletionUsageState* completion_usage;  // Indexed by public peer rank and physical NIXL channel.
 
     __device__ __host__ __forceinline__ bool is_scaleout_active(int idx) const {
@@ -202,6 +210,7 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
     for (int i = 0; i < kNumScaleupMaskWords; ++ i)
         topo.scaleup_mask.words[i] = __ldg(&ptr->scaleup_mask.words[i]);
     topo.transport = ptx::ldg_ptr(&ptr->transport);
+    topo.afd = ptx::ldg_ptr(&ptr->afd);
     topo.completion_usage = ptx::ldg_ptr(&ptr->completion_usage);
     return topo;
 #else
@@ -212,6 +221,8 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
 }  // namespace nixl::runtime::ep::elastic::topology
 
 namespace nixl::runtime::ep::elastic::adaptive {
+
+enum Direction { kFused, kSend, kRecv };
 
 // Compile-time channel maxima: the block shape and the channel slack of the buffers follow the fixed grid.
 constexpr int kNumMaxChannelsPerSM = 8;

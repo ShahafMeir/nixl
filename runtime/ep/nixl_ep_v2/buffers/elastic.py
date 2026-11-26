@@ -563,8 +563,8 @@ class ElasticBuffer:
                 raise ValueError(
                     "AFD requires connected compact BF16 or FP8 buffers with positive dimensions"
                 )
-            if self._afd_hybrid and num_slots != 1:
-                raise ValueError("Hybrid AFD currently requires one slot")
+            if self._afd_hybrid and num_slots > 2:
+                raise ValueError("Hybrid AFD supports up to two slots")
             max_num_rank_ids = max_num_scaleout_ranks * max_num_scaleup_ranks
             if not (
                 attention_count <= max_attention_ranks <= max_num_rank_ids

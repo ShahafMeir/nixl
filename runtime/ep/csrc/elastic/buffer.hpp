@@ -335,7 +335,8 @@ private:
         EP_HOST_ASSERT(not attention_ranks.empty() and not ffn_ranks.empty() and
                        attention_ranks.size() + ffn_ranks.size() == static_cast<size_t>(__builtin_popcount(live_domains) * live_positions.popc()) and
                        "AFD roles must cover the full live topology");
-        EP_HOST_ASSERT(not hybrid or afd_slots == 1);
+        EP_HOST_ASSERT(not hybrid or afd_slots <= 2);
+        EP_HOST_ASSERT(not hybrid or afd_slots == 1 or nixl_context->num_channels >= 2 * afd_slots);
         EP_HOST_ASSERT(num_experts_per_rank > 0 and num_topk > 0 and num_topk <= 32 and "Invalid AFD expert or top-k count");
         EP_HOST_ASSERT(hidden > 0 and hidden <= jit::device_runtime->get_num_smem_bytes() / sizeof(nv_bfloat16) and
                        hidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0 and "Invalid AFD hidden size for BF16 combine");
@@ -397,6 +398,7 @@ private:
                 num_topk, use_fp8_dispatch, allow_multiple_reduction, AFDRole::FFN,
                 max_num_scaleout_ranks * max_num_scaleup_ranks, ffn_ranks.size());
         }
+        device_topology.hybrid_worker_stride = hybrid_worker_extent;
         for (const auto role : {AFDRole::Attention, AFDRole::FFN}) {
             const auto& ranks = role == AFDRole::Attention ? attention_ranks : ffn_ranks;
             const auto extent = calculate_buffer_slot_size(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank, hidden,
@@ -411,6 +413,7 @@ private:
                 if (not hybrid)
                     device_topology.role_index[rid % max_num_scaleup_ranks] = i;
                 const auto peer_extent = device_topology.hybrid_worker_only.test(rid % max_num_scaleup_ranks) ? hybrid_worker_extent : extent;
+                EP_HOST_ASSERT(peer_extent <= (INT64_MAX - workspace_extent) / afd_slots);
                 EP_HOST_ASSERT(nixl_context->registered_bytes(rid) >= static_cast<uint64_t>(workspace_extent + peer_extent * afd_slots) and
                                "Destination registration is too small for its AFD role");
             }
@@ -422,10 +425,12 @@ private:
             for (int slot = 0; slot < afd_slots; ++slot)
                 reply_streams.push_back(acquire_reply_stream());
         }
-        const auto slot_stride = role == AFDRole::Attention ? device_topology.reply_stride : device_topology.dispatch_stride;
+        const bool hybrid_worker_only = device_topology.hybrid_worker_only.test(scaleup_rank_idx);
+        const auto slot_stride = hybrid_worker_only ? device_topology.hybrid_worker_stride :
+            role == AFDRole::Attention ? device_topology.reply_stride : device_topology.dispatch_stride;
         afd.emplace(AFDState{static_cast<int>(attention_ranks.size()), static_cast<int64_t>(slot_stride),
-                             device_topology.hybrid_worker_only.test(scaleup_rank_idx),
-                             mode, live_domains, live_positions, std::move(descriptor), std::move(hybrid_ffn_ranks)});
+                             hybrid_worker_only, mode, live_domains, live_positions,
+                             std::move(descriptor), std::move(hybrid_ffn_ranks)});
     }
 
 public:
@@ -1184,6 +1189,21 @@ private:
         // All new tensor allocations should happen after this
         const auto compute_stream = stream_control_prologue(comm_stream, previous_event, allocate_on_comm_stream, async_with_compute_stream);
 
+        // The attention reply stream may still own this slot's arena and CQ credits.
+        if (afd_hybrid and is_send and afd_slots > 1) {
+            const auto& reply_stream = reply_streams[slot];
+            cudaStreamCaptureStatus comm_capture;
+            CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(comm_stream, &comm_capture));
+            if (comm_capture == cudaStreamCaptureStatusActive) {
+                cudaStreamCaptureStatus reply_capture;
+                CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(reply_stream, &reply_capture));
+                // The first dispatch for this slot must join its reply stream before recording a dependency on it.
+                if (reply_capture == cudaStreamCaptureStatusNone)
+                    stream_wait(reply_stream, comm_stream);
+            }
+            stream_wait(comm_stream, reply_stream);
+        }
+
         // Handle tensors: capacity storage (the maximum world, the whole launch grid) handed back as live-shaped views;
         // the expert-indexed ones have the fixed slot count of this rank in every world
         const auto int_options = at::TensorOptions(torch::kCUDA).dtype(torch::kInt);
@@ -1277,7 +1297,11 @@ private:
 
         // Check buffer size
         int64_t num_dispatch_send_bytes = 0, num_combine_send_bytes = 0;
-        if (not afd or afd_hybrid) {
+        if (afd_hybrid and afd->hybrid_worker_only) {
+            const auto token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
+            const auto recv_bytes = afd_inbox_bytes(token_layout.get_num_bytes<false, int64_t>(), max_num_ranks, num_max_tokens_per_rank);
+            EP_HOST_ASSERT(recv_bytes <= num_buffer_bytes and "Worker dispatch arena is too small");
+        } else if (not afd or afd_hybrid) {
             const auto [num_shared_bytes, dispatch_bytes, combine_bytes] = get_buffer_arena(
                 num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_dispatch_send_bytes = dispatch_bytes;
@@ -1677,7 +1701,7 @@ private:
 
         // Check buffer size
         int64_t num_combine_send_bytes = 0;
-        if (not afd or afd_hybrid) {
+        if (not afd or (afd_hybrid and not afd->hybrid_worker_only)) {
             const auto [num_shared_bytes, num_dispatch_send_bytes, combine_bytes] = get_buffer_arena(
                 num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_combine_send_bytes = combine_bytes;

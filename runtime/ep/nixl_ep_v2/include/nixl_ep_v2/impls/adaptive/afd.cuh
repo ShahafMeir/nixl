@@ -6,6 +6,41 @@
 
 namespace nixl_ep_v2::elastic::adaptive {
 
+__device__ __forceinline__ int hybrid_slot_index(
+    const topology::AFDTopology& afd, const nixl::NIXLDeviceContext& ctx, const void* workspace) {
+    if (afd.num_slots == 1)
+        return 0;
+    const auto offset = reinterpret_cast<uintptr_t>(workspace) - reinterpret_cast<uintptr_t>(ctx.local_base);
+    return (offset / afd.workspace_stride) % afd.num_slots;
+}
+
+__device__ __forceinline__ uint64_t hybrid_slot_offset(
+    const topology::AFDTopology& afd, const int slot, const int position) {
+    if (slot == 0)
+        return 0;
+    const auto stride = afd.hybrid_worker_only.test(position) ? afd.hybrid_worker_stride : afd.dispatch_stride;
+    return slot * stride;
+}
+
+struct HybridChannelRange {
+    int first;
+    int count;
+};
+
+template <int kDirection>
+__device__ __forceinline__ HybridChannelRange hybrid_channel_range(
+    const topology::EPTopology& topo, const nixl::NIXLDeviceContext& ctx, const void* workspace) {
+    if constexpr (kDirection == kAFDHybrid) {
+        if (topo.afd->num_slots > 1) {
+            const int slot = hybrid_slot_index(*topo.afd, ctx, workspace);
+            const int first = slot * ctx.num_channels / topo.afd->num_slots;
+            const int end = (slot + 1) * ctx.num_channels / topo.afd->num_slots;
+            return {first, end - first};
+        }
+    }
+    return {0, ctx.num_channels};
+}
+
 template <int kDirection, int kExpertsPerRank>
 __device__ __forceinline__ int physical_expert(const topology::EPTopology& topo, int64_t expert) {
     if constexpr (kDirection == kFused)

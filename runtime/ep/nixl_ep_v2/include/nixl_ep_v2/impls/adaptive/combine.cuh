@@ -194,8 +194,9 @@ adaptive_combine_impl(nv_bfloat16* x,
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
     __syncwarp();
 
-    const auto nixl_channel_idx = comm::get_nixl_channel_idx(
-        sm_idx, warp_idx % kNumChannelsPerSM, topo.num_active_sms, ctx.num_channels);
+    const auto channel_range = hybrid_channel_range<kDirection>(topo, ctx, workspace);
+    const auto nixl_channel_idx = channel_range.first + comm::get_nixl_channel_idx(
+        sm_idx, warp_idx % kNumChannelsPerSM, topo.num_active_sms, channel_range.count);
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
     constexpr int kEndBarrierIndex = 1;   // the direct kernel's end sequence (`comm::active_grid_arrive`)
 
@@ -211,7 +212,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
     } else {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
-            transport, workspace_layout, topo, sm_idx, thread_idx);
+            transport, workspace_layout, topo, sm_idx, thread_idx, true, true, channel_range.first);
     }
 
     // Adjust register count at certain cases
@@ -444,6 +445,9 @@ adaptive_combine_impl(nv_bfloat16* x,
         };
         // The live peers' region bases, loaded once per warp into lane registers (lane `l` of word `j` holds position
         // `j * 32 + l`) and fetched with a shuffle under a warp-uniform `k`: the table load behind `get_p2p_ptr` leaves the per-token path
+        int slot = 0;
+        if constexpr (kDirection == kAFDHybrid)
+            slot = hybrid_slot_index(*topo.afd, ctx, workspace);
         unsigned long long stored_scaleup_p2p_base[kNumScaleupRanksPerLane];
         #pragma unroll
         for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
@@ -459,7 +463,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                 base = (k >> 5) == j ? word : base;
             }
             EP_DEVICE_ASSERT(base != 0ull and "A scale-up peer is not reachable with stores");
-            return transport.get_p2p_ptr_from_base(reinterpret_cast<uint8_t*>(base), ptr);
+            auto* peer_base = reinterpret_cast<uint8_t*>(base);
+            if constexpr (kDirection == kAFDHybrid) {
+                return static_cast<void*>(peer_base + (topo.afd->inbox_offset + hybrid_slot_offset(*topo.afd, slot, k)));
+            } else {
+                return transport.get_p2p_ptr_from_base(peer_base, ptr);
+            }
         };
 
         // Tail issuer

@@ -313,9 +313,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int warps_per_fw_channel = 1 + (kNumWarps * kNumSMs - 1 - fw_logical_channel) / num_channels;
     const int token_stride = warps_per_fw_channel * num_channels;
     const auto ctx = nixl::load_context(topo.transport);
-    const int rx_nixl_channel = comm::get_nixl_channel_idx(
+    const auto channel_range = hybrid_channel_range<kDirection>(topo, ctx, workspace);
+    const int rx_nixl_channel = channel_range.first + comm::get_nixl_channel_idx(
         fw_logical_channel % topo.num_active_sms, fw_logical_channel / topo.num_active_sms,
-        topo.num_active_sms, kNumNixlChannels);
+        topo.num_active_sms, kDirection == kAFDHybrid ? channel_range.count : kNumNixlChannels);
     const nixl::NIXLTransport completion_transport(ctx, rx_nixl_channel);
     const int peer_id = topology::rank_id(lane_idx, topo.scaleup_rank_idx, num_max_scaleup_ranks);
 

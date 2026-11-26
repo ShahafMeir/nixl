@@ -192,13 +192,14 @@ adaptive_dispatch_impl(
 
     // QP 0 carries notify traffic; logical data channels share the remaining QPs.
     const int warp_in_sm_idx = (warp_idx - kNumNotifyWarps) % kNumChannelsPerSM;
-    const auto nixl_channel_idx = warp_idx < kNumNotifyWarps ? comm::get_nixl_notify_channel_idx() :
-        comm::get_nixl_channel_idx(sm_idx, warp_in_sm_idx, num_active_sms, ctx.num_channels);
+    const auto channel_range = hybrid_channel_range<kDirection>(topo, ctx, workspace);
+    const auto nixl_channel_idx = channel_range.first + (warp_idx < kNumNotifyWarps ? comm::get_nixl_notify_channel_idx() :
+        comm::get_nixl_channel_idx(sm_idx, warp_in_sm_idx, num_active_sms, channel_range.count));
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
 
     if (not is_direct)
         comm::replenish_cq_rq<kNumNotifyWarps, kNumScaleoutWarps, kNumMaxScaleupRanks>(
-            transport, topo, sm_idx, warp_idx, lane_idx);
+            transport, topo, sm_idx, warp_idx, lane_idx, channel_range.count);
 
     // Entry synchronisation. Direct mode without zero copy: per-peer ready/arrived signalling instead of the two full-team
     // barriers (`comm::kPeerReadyWord`): SM 0 publishes our READY now, every remote write below sits behind its writer's acquire
@@ -210,7 +211,7 @@ adaptive_dispatch_impl(
             comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
     } else if (not zc) {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
-            transport, workspace_layout, topo, sm_idx, thread_idx);
+            transport, workspace_layout, topo, sm_idx, thread_idx, true, true, channel_range.first);
     }
     EP_PROFILE_STAMP(workspace_layout, 1);
 
@@ -1334,6 +1335,9 @@ adaptive_dispatch_impl(
     } else {
         const int forward_warp_idx = warp_idx - (kNumNotifyWarps + kNumScaleoutWarps);
         const int channel_idx = comm::cross_sm_warp_idx(sm_idx, forward_warp_idx, num_active_sms);
+        int slot = 0;
+        if constexpr (kDirection == kAFDHybrid)
+            slot = hybrid_slot_index(*topo.afd, ctx, workspace);
         if (not worker_only)
             scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
         scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
@@ -1487,9 +1491,17 @@ adaptive_dispatch_impl(
 
                 // Issue TMAs
                 if (stored_dst_slot_idx >= 0) {
-                    const auto dst_ptr = transport.get_p2p_ptr(
-                        scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                        scaleup_peer_id(stored_dst_scaleup_rank_idx));
+                    const auto peer = scaleup_peer_id(stored_dst_scaleup_rank_idx);
+                    void* dst_ptr;
+                    if constexpr (kDirection == kAFDHybrid) {
+                        const auto offset = hybrid_slot_offset(*topo.afd, slot, stored_dst_scaleup_rank_idx) +
+                            scaleup_rank_idx * scaleup_buffer.get_num_bytes_per_rank() +
+                            stored_dst_slot_idx * scaleup_buffer.get_num_bytes_per_token();
+                        dst_ptr = afd_inbox_record(transport, topo, peer, offset);
+                    } else {
+                        dst_ptr = transport.get_p2p_ptr(
+                            scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(), peer);
+                    }
                     EP_DEVICE_ASSERT(dst_ptr != nullptr and "A scale-up peer is not reachable with stores");
                     ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
                     ptx::tma_store_commit();

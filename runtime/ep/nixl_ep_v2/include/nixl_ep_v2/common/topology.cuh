@@ -127,6 +127,7 @@ struct AFDTopology {
     // Hybrid owners index the full live rectangle, whose width can differ from the transport ID stride.
     const int* hybrid_ffn_ranks;
     ScaleupMask hybrid_worker_only;
+    uint64_t hybrid_worker_stride;
 };
 
 // Device-resident topology descriptor (`EPTopology`): written by the host between launches, read by every adaptive kernel block at entry

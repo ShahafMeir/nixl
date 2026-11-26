@@ -157,12 +157,12 @@ __device__ __forceinline__ bool is_cq_replenish_warp(const int sm_idx, const int
 template <int kNumNotifyWarps, int kNumScaleoutWarps, int kNumMaxScaleupRanks>
 __device__ __forceinline__ void replenish_cq_rq(const nixl::NIXLTransport& transport,
                                                const topology::EPTopology& topo,
-                                               const int sm_idx, const int warp_idx, const int lane_idx) {
+                                               const int sm_idx, const int warp_idx, const int lane_idx, const int num_channels) {
     const auto& ctx = transport.ctx;
     if (warp_idx >= kNumNotifyWarps + kNumScaleoutWarps) {
         const int forward_warp_idx = warp_idx - kNumNotifyWarps - kNumScaleoutWarps;
         if (is_cq_replenish_warp(
-                sm_idx, forward_warp_idx, topo.num_active_sms, ctx.num_channels - 1)) {
+                sm_idx, forward_warp_idx, topo.num_active_sms, num_channels - 1)) {
             if (lane_idx != topo.scaleout_rank_idx and topo.is_scaleout_live(lane_idx)) {
                 auto* state = &topo.completion_usage[lane_idx * ctx.num_channels + transport.channel];
                 const auto consumed = state->dispatch_consumed + state->combined_consumed;
@@ -376,7 +376,8 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLTransport& transp
                                                const layout::WorkspaceLayout& workspace,
                                                const topology::EPTopology& topo,
                                                const int& sm_idx, const int& thread_idx,
-                                               bool do_scaleout = true, bool do_scaleup = true) {
+                                               bool do_scaleout = true, bool do_scaleup = true,
+                                               int notify_channel = get_nixl_notify_channel_idx()) {
     const auto grid_barrier_ptr = workspace.get_active_grid_barrier_ptr();
     const auto& num_active_sms = topo.num_active_sms;
 
@@ -399,7 +400,7 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLTransport& transp
     do_scaleup &= topo.scaleup_mask.popc() > 1;
 
     // Barrier arrivals use the NIXL notify channel
-    const nixl::NIXLTransport barrier_transport(transport.ctx, get_nixl_notify_channel_idx());
+    const nixl::NIXLTransport barrier_transport(transport.ctx, notify_channel);
     if (do_scaleup and do_scaleout) {
         EP_DEVICE_ASSERT(num_active_sms >= 2 and "At least 2 SMs for a hybrid barrier");
         if (sm_idx == 0) {

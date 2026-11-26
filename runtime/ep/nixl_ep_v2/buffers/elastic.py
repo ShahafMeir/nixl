@@ -538,6 +538,9 @@ class ElasticBuffer:
 
         attention: list[int] = []
         ffn: list[int] = []
+        self._afd_hybrid = self.role is not None and (
+            self.mode_of((1 << num_group_scaleout_ranks) - 1) == "hybrid"
+        )
         if self.role is not None:
             ranks: dict[AFDRole, list[int]] = {role: [] for role in AFDRole}
             for rank, config in enumerate(configs):
@@ -546,29 +549,38 @@ class ElasticBuffer:
                 ranks[config.role].append(domain * max_num_scaleup_ranks + position)
             attention = sorted(ranks[AFDRole.ATTENTION])
             ffn = sorted(ranks[AFDRole.FFN])
+            attention_positions = {rid % max_num_scaleup_ranks for rid in attention}
             attention_count, ffn_count = len(attention), len(ffn)
             max_attention_ranks = max_attention_ranks or attention_count
             max_ffn_ranks = max_ffn_ranks or ffn_count
             if (
-                num_group_scaleout_ranks != 1
-                or not connect_group
+                not connect_group
                 or deterministic
                 or num_zero_copy_slots > 0
                 or min(hidden, num_topk, num_experts_per_rank, num_max_tokens_per_rank)
                 <= 0
             ):
                 raise ValueError(
-                    "AFD requires connected single-domain compact BF16 or FP8 buffers with positive dimensions"
+                    "AFD requires connected compact BF16 or FP8 buffers with positive dimensions"
                 )
+            if self._afd_hybrid and num_slots != 1:
+                raise ValueError("Hybrid AFD currently requires one slot")
+            max_num_rank_ids = max_num_scaleout_ranks * max_num_scaleup_ranks
             if not (
-                attention_count <= max_attention_ranks <= max_num_scaleup_ranks
-                and ffn_count <= max_ffn_ranks <= max_num_scaleup_ranks
+                attention_count <= max_attention_ranks <= max_num_rank_ids
+                and ffn_count <= max_ffn_ranks <= max_num_rank_ids
             ):
                 raise ValueError(
-                    "AFD role bounds must cover membership within the declared domain"
+                    "AFD role bounds must cover membership within the declared topology"
                 )
 
-        def arena_size(role):
+        def arena_size(role, position):
+            worker_only = self._afd_hybrid and position not in attention_positions
+            attention_bound = (
+                max_num_scaleout_ranks * max_num_scaleup_ranks
+                if worker_only
+                else max_attention_ranks
+            )
             return num_slots * _C.calculate_elastic_buffer_slot_size(
                 max_num_scaleout_ranks,
                 max_num_scaleup_ranks,
@@ -578,25 +590,26 @@ class ElasticBuffer:
                 use_fp8_dispatch,
                 allow_multiple_reduction,
                 None if role is None else getattr(_C.AFDRole, role.name),
-                max_attention_ranks or 0,
+                attention_bound or 0,
                 max_ffn_ranks or 0,
+                self._afd_hybrid and not worker_only,
             )
 
         if self.role is not None:
-            sizes = {role: arena_size(role) for role in AFDRole}
             alignment = _C.get_elastic_buffer_alignment()
-            for config in configs:
+            for rank, config in enumerate(configs):
+                position = value_or(config.position, rank % num_group_scaleup_ranks)
                 explicit = config.num_bytes
                 if explicit is not None and (
-                    explicit < sizes[config.role] or explicit % alignment
+                    explicit < arena_size(config.role, position) or explicit % alignment
                 ):
                     raise ValueError(
                         "AFD explicit token arena is too small or misaligned"
                     )
             if num_bytes is None:
-                num_bytes = sizes[self.role]
+                num_bytes = arena_size(self.role, scaleup_rank_idx)
         elif num_bytes is None:
-            num_bytes = arena_size(None)
+            num_bytes = arena_size(None, scaleup_rank_idx)
 
         # The arena's wire: bytes per row and scale-factor packs per row (what the kernels move), from the constructor's `zc_` flags
         assert not (
@@ -846,7 +859,14 @@ class ElasticBuffer:
             )
         if role is not None:
             role = AFDRole(role)
-            if max_attention_ranks and max_ffn_ranks:
+            if (
+                max_attention_ranks
+                and max_ffn_ranks
+                and (
+                    max_num_scaleout_ranks == 1
+                    or (max_num_scaleout_ranks == 0 and group is None and store is None)
+                )
+            ):
                 max_num_scaleout_ranks = max_num_scaleout_ranks or 1
                 max_num_scaleup_ranks = (
                     max_num_scaleup_ranks or max_attention_ranks + max_ffn_ranks
@@ -861,12 +881,15 @@ class ElasticBuffer:
             )
             max_num_scaleout_ranks = max_num_scaleout_ranks or group_domains
             max_num_scaleup_ranks = max_num_scaleup_ranks or group_positions
+        reserve_hybrid_relay = False
         if role is not None:
-            if max_num_scaleout_ranks != 1:
-                raise ValueError("AFD sizing requires one NVLink domain")
-            # Without explicit role counts the remaining positions can all be peers.
-            max_attention_ranks = max_attention_ranks or max_num_scaleup_ranks - 1
-            max_ffn_ranks = max_ffn_ranks or max_num_scaleup_ranks - 1
+            # Without rank positions, reserve space for a full relay in hybrid mode.
+            reserve_hybrid_relay = (
+                ElasticBuffer.mode_of((1 << max_num_scaleout_ranks) - 1) == "hybrid"
+            )
+            max_num_ranks = max_num_scaleout_ranks * max_num_scaleup_ranks
+            max_attention_ranks = max_attention_ranks or max_num_ranks - 1
+            max_ffn_ranks = max_ffn_ranks or max_num_ranks - 1
         # NOTES: calculate_elastic_buffer_slot_size already returns 2 MB-aligned values
         return num_slots * _C.calculate_elastic_buffer_slot_size(
             max_num_scaleout_ranks,
@@ -879,6 +902,7 @@ class ElasticBuffer:
             None if role is None else getattr(_C.AFDRole, role.name),
             max_attention_ranks or 0,
             max_ffn_ranks or 0,
+            reserve_hybrid_relay,
         )
 
     def barrier(
@@ -1241,8 +1265,8 @@ class ElasticBuffer:
         )
         if mode is None:
             mode = self.mode_of(scaleout_mask)
-        if self.role is not None and mode != "direct":
-            raise ValueError("AFD requires its fixed single-domain membership")
+        if self.role is not None and (mode == "hybrid") != self._afd_hybrid:
+            raise ValueError("AFD requires its fixed topology mode")
         # The position mask crosses the extension as 64-bit words (a whole NVL72 domain needs more than 64 bits)
         words = [
             (scaleup_mask >> (64 * i)) & ((1 << 64) - 1)
@@ -1691,7 +1715,14 @@ class ElasticBuffer:
         check_torch_deterministic()
         bucket = value_or(bucket, self.num_max_tokens_per_rank)
         alignment = value_or(alignment, 1)
-        return bucket, alignment, self._dispatch_sms(self._dispatch_topk, 0)
+        # Both sides of an RDMA rail must use the same channel partition. The hybrid
+        # grid is set collectively, since rank-local bandwidth estimates can differ.
+        num_sms = (
+            self.get_topology()[1]
+            if self._afd_hybrid
+            else self._dispatch_sms(self._dispatch_topk, 0)
+        )
+        return bucket, alignment, num_sms
 
     def _unpack_result(
         self,
@@ -1857,6 +1888,8 @@ class ElasticBuffer:
             handle.do_expand,
             handle.num_expanded_tokens,
             handle.slot,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
         )
         self._afd_handles[handle.slot] = None
         return EventOverlap(event)
@@ -1884,6 +1917,8 @@ class ElasticBuffer:
             handle.num_sms,
             handle.do_expand,
             handle.slot,
+            handle.token_metadata_at_forward,
+            handle.channel_linked_list,
         )
         self._afd_handles[handle.slot] = None
         return combined_x, weights, EventOverlap(event)

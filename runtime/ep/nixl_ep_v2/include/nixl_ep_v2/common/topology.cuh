@@ -124,6 +124,9 @@ struct AFDTopology {
     ScaleupMask attention_mask, ffn_mask;
     // A logical expert's owner quotient indexes this table of sorted NVLink positions.
     int ffn_ranks[kNumMaxScaleupRanksCap];
+    // Hybrid owners index the full live rectangle, whose width can differ from the transport ID stride.
+    const int* hybrid_ffn_ranks;
+    ScaleupMask hybrid_worker_only;
 };
 
 // Device-resident topology descriptor (`EPTopology`): written by the host between launches, read by every adaptive kernel block at entry
@@ -213,7 +216,7 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
 
 namespace nixl_ep_v2::elastic::adaptive {
 
-enum Direction { kFused, kSend, kRecv };
+enum Direction { kFused, kSend, kRecv, kAFDHybrid };
 
 // Compile-time channel maxima: the block shape and the channel slack of the buffers follow the fixed grid.
 constexpr int kNumMaxChannelsPerSM = 8;

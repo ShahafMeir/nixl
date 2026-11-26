@@ -59,6 +59,15 @@ static void __instantiate_kernels() {
     auto copy_afd_bf16 = &dispatch_copy_epilogue_impl<true, false, false, 148, 7, 16, 14336, 0, 8, 8, 128, true>;
     auto copy_afd_fp8 = &dispatch_copy_epilogue_impl<true, false, false, 148, 7, 16, 7168, 56, 8, 8, 128, true>;
     (void) dispatch_recv_fp8; (void) copy_afd_bf16; (void) copy_afd_fp8;
+    // Both AFD endpoints run the same-position hybrid transport, including the relay on attention ranks.
+    auto hybrid_dispatch = &adaptive_dispatch_impl<true, false, 26, 4, 7, 2, 4, 14336, 0, 4, 3, 1, 2000000000ll, kAFDHybrid>;
+    auto hybrid_dispatch_fp8 = &adaptive_dispatch_impl<false, false, 26, 4, 7, 2, 4, 7168, 56, 4, 8, 128, 2000000000ll, kAFDHybrid>;
+    auto hybrid_combine = &adaptive_combine_impl<false, true, 26, 7, 2, 4, 7168, 4, 3, 2000000000ll, kAFDHybrid>;
+    auto hybrid_combine_expanded = &adaptive_combine_impl<true, false, 26, 7, 2, 4, 7168, 4, 8, 2000000000ll, kAFDHybrid>;
+    auto hybrid_reduce = &combine_reduce_epilogue_impl<false, true, 148, 16, 7, 64, 7168, 4, 3, 2000000000ll, kAFDHybrid>;
+    auto hybrid_reduce_expanded = &combine_reduce_epilogue_impl<true, false, 148, 16, 7, 64, 7168, 4, 8, 2000000000ll, kAFDHybrid>;
+    (void) hybrid_dispatch; (void) hybrid_dispatch_fp8; (void) hybrid_combine; (void) hybrid_combine_expanded;
+    (void) hybrid_reduce; (void) hybrid_reduce_expanded;
     auto p8 = reinterpret_cast<void*>(&adaptive_dispatch_impl<false, false, 26, 4, 7, 32, 128, 14336, 0, 1, 8, 1, 2000000000ll>);
     auto p9 = reinterpret_cast<void*>(&adaptive_combine_impl<false, true, 26, 7, 32, 128, 7168, 1, 8, 2000000000ll>);
     // FP8 wire at hidden 7168 (56 SF packs): top-6 (top-8 is `pf` above)

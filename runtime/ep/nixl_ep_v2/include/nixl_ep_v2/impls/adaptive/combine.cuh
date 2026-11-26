@@ -64,6 +64,14 @@ __device__ __forceinline__ void reduce_local_combine_row(
     __syncwarp();
 }
 
+__device__ __forceinline__ layout::BufferLayout<false> get_hybrid_reply_layout(
+    layout::BufferLayout<false> peer_layout, void* peer_slot,
+    int scaleup_rank_idx, bool use_scaleup_rank_layout) {
+    // Index reply rows from the relay's allocated slot, even when our local slot only holds dispatch rows.
+    peer_layout.base = peer_slot;
+    return use_scaleup_rank_layout ? peer_layout.get_rank_buffer(scaleup_rank_idx) : peer_layout;
+}
+
 // DeepSeek's hybrid combine on a fixed grid; rank decomposition and active block count come from the topology descriptor (`EPTopology`)
 // Elastic on the NIXL transport: masked positions have no linked list and get no tails, masked domains are not sent to (see `topology.cuh`)
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
@@ -123,7 +131,8 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
     EP_DEVICE_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks and num_scaleup_ranks <= kNumMaxScaleupRanks);
     EP_DEVICE_ASSERT(topo.is_participant() and "A rank outside the live world must not launch");
-    if constexpr (kDirection != kFused)
+    constexpr bool kDirectAFD = kDirection == kSend or kDirection == kRecv;
+    if constexpr (kDirectAFD)
         topo.scaleup_mask = kDirection == kRecv ? topo.afd->ffn_mask : topo.afd->attention_mask;
 
     // Dense rank ids of our peers
@@ -132,7 +141,7 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Layout decisions (compile-time in the hybrid kernel)
     const bool use_scaleout_rank_layout = kAllowMultipleReduction and num_scaleout_ranks <= kNumTopk;
-    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    const int reply_ranks = kDirectAFD ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
     const bool use_scaleup_rank_layout = kAllowMultipleReduction and reply_ranks <= kNumTopk;
     const int num_tokens_in_scaleout_layout = use_scaleout_rank_layout ? num_scaleout_ranks : kNumTopk;
     const int num_tokens_in_scaleup_layout = use_scaleup_rank_layout ? reply_ranks : kNumTopk;
@@ -156,11 +165,16 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Token layouts
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, 0, kNumTopk, false);
+    // Keep the symmetric row stride, and send only the preweighted BF16 payload for hybrid AFD.
+    const int reply_bytes = kDirection == kAFDHybrid ? kNumHiddenBytes : token_layout.get_num_bytes<false>();
 
     // TMA buffers
     extern __shared__ __align__(ptx::kNumTMAAlignBytes) int8_t smem[];
     const auto tma_buffer = layout::BufferLayout<true>(
         token_layout, kNumWarps, 1, smem).get_rank_buffer(warp_idx).get_token_buffer(0);
+
+    // A worker-only rail has no local relay payload buffers.
+    const bool worker_only = kDirection == kAFDHybrid and topo.afd->hybrid_worker_only.test(scaleup_rank_idx);
 
     // All the buffer layouts
     auto scaleup_buffer = layout::BufferLayout<false>(
@@ -168,7 +182,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         buffer);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
         token_layout, num_tokens_in_scaleout_layout, num_max_tokens_per_rank,
-        scaleup_buffer.get_buffer_end_ptr());
+        worker_only ? buffer : scaleup_buffer.get_buffer_end_ptr());
     auto scaleout_send_buffer = layout::BufferLayout<false>(
         token_layout, kAllowMultipleReduction ? 1 : kNumTopk, num_channels * (num_scaleout_ranks * num_max_tokens_per_channel),
         send_buffer);
@@ -188,7 +202,7 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Global parallel barriers for scale-out subteam and scale-up subteam
     // NOTES: the hybrid roles need a grid sync first, as there are channel scale-up tail cleaning before;
     // the direct path has no such cleaning and starts like DeepSeek's direct kernel (no start sync)
-    const bool is_direct = kDirection != kFused || topo.mode == topology::kModeDirect;
+    const bool is_direct = kDirectAFD or (kDirection == kFused and topo.mode == topology::kModeDirect);
     // Direct mode: per-peer ready/arrived signalling instead of the two full-team barriers (`comm::kPeerReadyWord`): SM 0 publishes
     // our READY now, every remote row write below sits behind its writer's acquire of the destination's READY, and the grid's
     // last block exchanges the ARRIVED words at the end
@@ -412,8 +426,10 @@ adaptive_combine_impl(nv_bfloat16* x,
             ptx::warpgroup_reg_dealloc<kNumRegistersForScaleupWarps>();
 
         // Shift into the right buffer if using rank layout
-        if (use_scaleup_rank_layout)
-            scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
+        if constexpr (kDirection != kAFDHybrid) {
+            if (use_scaleup_rank_layout)
+                scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
+        }
 
         // Expanding send mode must not be backward
         if constexpr (kDoExpandedSend)
@@ -554,18 +570,25 @@ adaptive_combine_impl(nv_bfloat16* x,
                 const auto src_global_token_idx = __ldg(src_metadata + token_idx * kMetadataStride + 0);
                 const auto src_token_idx = src_global_token_idx % num_max_tokens_per_rank;
                 const auto src_scaleout_rank_idx = src_global_token_idx / (num_max_tokens_per_rank * num_scaleup_ranks);
+                auto hybrid_peer_layout = scaleup_buffer;
+                if constexpr (kDirection == kAFDHybrid)
+                    hybrid_peer_layout = get_hybrid_reply_layout(
+                        scaleup_buffer, scaleup_peer_ptr(buffer, dst_scaleup_rank_idx),
+                        scaleup_rank_idx, use_scaleup_rank_layout);
+                const auto& dst_scaleup_buffer = kDirection == kAFDHybrid ? hybrid_peer_layout : scaleup_buffer;
                 auto token_buffer = [&]() {
                     if (use_scaleup_rank_layout) {
                         const auto src_slot_idx = __ldg(src_metadata + token_idx * kMetadataStride + 1) / kNumTopk;
-                        return scaleup_buffer.get_token_buffer(src_slot_idx);
+                        return dst_scaleup_buffer.get_token_buffer(src_slot_idx);
                     } else {
                         const auto master_topk_idx = __ldg(src_metadata + token_idx * kMetadataStride + 1) % kNumTopk;
-                        return scaleup_buffer
+                        return dst_scaleup_buffer
                             .get_rank_buffer(master_topk_idx)
                             .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
                     }
                 }();
-                token_buffer.set_base_ptr(scaleup_peer_ptr(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
+                if constexpr (kDirection != kAFDHybrid)
+                    token_buffer.set_base_ptr(scaleup_peer_ptr(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
 
                 // Some checks
                 EP_STATIC_ASSERT(kHidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0, "Invalid hidden");
@@ -608,11 +631,12 @@ adaptive_combine_impl(nv_bfloat16* x,
                         if (topk_slot_idx < 0)
                             continue;
 
-                        // Resolved by the whole warp (warp-uniform inputs): `scaleup_peer_ptr` shuffles the peer's base, every lane takes part
-                        const auto dst_token_buffer = scaleup_buffer
+                        const auto dst_token_buffer = dst_scaleup_buffer
                             .get_rank_buffer(k)
                             .get_token_buffer(src_scaleout_rank_idx * num_max_tokens_per_rank + src_token_idx);
-                        const auto dst_ptr = scaleup_peer_ptr(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx);
+                        // Regular EP resolves the peer pointer warp-wide because the base lookup shuffles.
+                        const auto dst_ptr = kDirection == kAFDHybrid ? dst_token_buffer.get_base_ptr() :
+                            scaleup_peer_ptr(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx);
                         if (ptx::elect_one_sync()) {
                             // Load
                             const auto load_ptr = math::advance_ptr(x, static_cast<int64_t>(kDoExpandedSend ? topk_slot_idx : token_idx) * kNumHiddenBytes);
@@ -623,7 +647,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                             // NOTES: We don't need to care about `topk_weights` since we are in expand mode
 
                             // Store
-                            ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                            ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), reply_bytes);
                             ptx::tma_store_commit();
                         }
                         __syncwarp();
@@ -656,7 +680,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                     // Issue stores
                     ptx::tma_store_1d(
                         token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
-                        token_layout.get_num_bytes<false>());
+                        reply_bytes);
                     ptx::tma_store_commit();
                 }
                 #pragma unroll
@@ -688,7 +712,8 @@ adaptive_combine_impl(nv_bfloat16* x,
             ptx::warpgroup_reg_alloc<kNumRegistersForForwardWarps>();
 
         // Shift into the right buffer
-        scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer(channel_idx, num_scaleout_ranks * num_max_tokens_per_channel);
+        if (not worker_only)
+            scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer(channel_idx, num_scaleout_ranks * num_max_tokens_per_channel);
 
         // This channel's forwarding metadata (`layout::ForwardMetadataLayout`: one row per forwarded token, then the footer)
         const auto forward_metadata = layout::ForwardMetadataLayout<kNumTopk>{num_scaleout_ranks, num_max_tokens_per_channel};
@@ -717,7 +742,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                     transport.rdma_put_with_immediate(
                         last_recv_token_buffer_ptr,
                         last_send_token_buffer_ptr,
-                        token_layout.get_num_bytes<false>(),
+                        reply_bytes,
                         scaleout_peer_id(last_src_scaleout_rank_idx),
                         last_src_token_idx);
                     EP_PROFILE_ACCUM_END(workspace_layout, 40, profile_t_put, profile_warp);
@@ -739,6 +764,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         EP_STATIC_ASSERT(kNumWindowTokens == 8 * sizeof(forwarded_mask), "The window is one mask word");
         const auto window_bit = [](const int& idx) { return 1u << (idx % kNumWindowTokens); };
         const int last_token_idx = -__ldg(token_metadata_at_forward + forward_metadata.length_word()) - 2;
+        EP_DEVICE_ASSERT((not worker_only or last_token_idx == -1) and "A worker-only rail has no forwarded rows");
         int first_pending_token_idx = last_token_idx;
 
         // The scale-up tails, cached: lane `l` of group `j` holds peer `j * 32 + l`'s (zero at rest, below every threshold).
@@ -844,8 +870,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                         // Issue TMA load, and wait
                         ptx::tma_load_1d(
                             tma_buffer.get_base_ptr(), scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_slot_idx).get_base_ptr(),
-                            mbarrier_ptr, token_layout.get_num_bytes<false>());
-                        ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, token_layout.get_num_bytes<false>());
+                            mbarrier_ptr, reply_bytes);
+                        ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, reply_bytes);
                         ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
 
                         // Stage the payload in the send buffer for RDMA, else directly in our receive buffer
@@ -853,7 +879,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                         const auto send_buffer_ptr = src_scaleout_rank_idx == scaleout_rank_idx ?
                             recv_buffer_ptr : scaleout_send_buffer.get_rank_buffer(k).get_token_buffer(i).get_base_ptr();
                         ptx::tma_store_fence();
-                        ptx::tma_store_1d(send_buffer_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                        ptx::tma_store_1d(send_buffer_ptr, tma_buffer.get_base_ptr(), reply_bytes);
                         ptx::tma_store_commit();
                         ptx::tma_store_wait();
 
@@ -864,14 +890,14 @@ adaptive_combine_impl(nv_bfloat16* x,
                                 transport.rdma_put_with_immediate(
                                     recv_buffer_ptr,
                                     send_buffer_ptr,
-                                    token_layout.get_num_bytes<false>(),
+                                    reply_bytes,
                                     scaleout_peer_id(src_scaleout_rank_idx),
                                     src_token_idx);
                             } else {
                                 transport.rdma_put(
                                     recv_buffer_ptr,
                                     send_buffer_ptr,
-                                    token_layout.get_num_bytes<false>(),
+                                    reply_bytes,
                                     scaleout_peer_id(src_scaleout_rank_idx), false);
                             }
                             EP_PROFILE_ACCUM_END(workspace_layout, 40, profile_t_put, profile_warp);
@@ -920,14 +946,15 @@ adaptive_combine_impl(nv_bfloat16* x,
                 );
                 EP_PROFILE_ACCUM_END(workspace_layout, 45, profile_t_reduce, profile_warp and lane_idx == 0);
 
-                // Merge topk weights
-                // NOTES: the slot indices must follow the master lane
-                stored_src_buffer_idx = ptx::exchange(
-                    stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
-                if (stored_src_scaleup_rank_idx >= 0) {
-                    tma_buffer.get_topk_weights_ptr()[lane_idx] =
-                        scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true)
-                                    .get_topk_weights_ptr()[lane_idx];
+                // AFD replies are already weighted. Regular EP forwards weights in the master lane's slot.
+                if constexpr (kDirection != kAFDHybrid) {
+                    stored_src_buffer_idx = ptx::exchange(
+                        stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
+                    if (stored_src_scaleup_rank_idx >= 0) {
+                        tma_buffer.get_topk_weights_ptr()[lane_idx] =
+                            scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true)
+                                        .get_topk_weights_ptr()[lane_idx];
+                    }
                 }
                 ptx::tma_store_fence();
                 __syncwarp(); // Necessary to let the leader lane see the writes
@@ -951,7 +978,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                     EP_PROFILE_ACCUM_BEGIN(profile_t_stage);   // slot 46: store issue
                     ptx::tma_store_fence();
                     ptx::tma_store_1d(send_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
-                                    token_layout.get_num_bytes<false>());
+                                    reply_bytes);
                     ptx::tma_store_commit();
                     EP_PROFILE_ACCUM_END(workspace_layout, 46, profile_t_stage, profile_warp);
                 }

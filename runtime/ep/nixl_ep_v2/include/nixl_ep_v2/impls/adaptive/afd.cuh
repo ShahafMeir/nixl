@@ -12,7 +12,9 @@ __device__ __forceinline__ int physical_expert(const topology::EPTopology& topo,
         return expert;
     if (expert < 0 || expert / kExpertsPerRank >= topo.afd->num_ffn_ranks)
         return -1;
-    const int rank = topo.scaleout_rank_idx * topo.num_scaleup_ranks + topo.afd->ffn_ranks[expert / kExpertsPerRank];
+    const auto owner = expert / kExpertsPerRank;
+    const int rank = kDirection == kAFDHybrid ? topo.afd->hybrid_ffn_ranks[owner] :
+        topo.scaleout_rank_idx * topo.num_scaleup_ranks + topo.afd->ffn_ranks[owner];
     return rank * kExpertsPerRank + expert % kExpertsPerRank;
 }
 

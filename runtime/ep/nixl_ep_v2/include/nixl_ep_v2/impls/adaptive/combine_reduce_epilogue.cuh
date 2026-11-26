@@ -60,7 +60,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int num_channels = kNumChannelsPerSM * topo.num_active_sms;
     // Fixed expert slots per rank: the live expert count follows the live rank count
     const int num_experts_per_rank = kNumExpertsPerRank;
-    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    constexpr bool kDirectAFD = kDirection == kSend or kDirection == kRecv;
+    const int reply_ranks = kDirectAFD ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
     const bool use_scaleup_rank_layout = kAllowMultipleReduction and reply_ranks <= kNumTopk;
     const int num_tokens_in_scaleup_layout = use_scaleup_rank_layout ? reply_ranks : kNumTopk;
 
@@ -68,7 +69,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the POSITION of the rank owning the expert
     //           (the one live domain need not be domain 0, so an owner's global rank is not its position)
-    const bool is_direct = kDirection != kFused || topo.mode == topology::kModeDirect;
+    const bool is_direct = kDirectAFD or (kDirection == kFused and topo.mode == topology::kModeDirect);
     const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = kAllowMultipleReduction and num_reduce_ranks <= kNumTopk;
     const int num_tokens_in_layout = use_rank_layout ? num_reduce_ranks : kNumTopk;

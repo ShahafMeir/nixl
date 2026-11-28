@@ -51,7 +51,8 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             int num_recv_tokens, const int num_max_scaleup_ranks,
                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
                             const topology::EPTopology* topology_ptr,
-                            const int num_max_tokens_per_rank) {
+                            const int num_max_tokens_per_rank,
+                            const int compact_capacity, const int expanded_capacity) {
     // Topology
     const auto topo = topology::load<kAFD>(topology_ptr);
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
@@ -100,9 +101,20 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     EP_PROFILE_STAMP(profile_layout, 12);
 #endif
 
-    // For no CPU sync case, the number of received tokens should be read from the GPU tensor
+    // No CPU sync: read the actual compact count after the receive kernel has completed.
+    const bool check_bounds = kAFD and kDoExpand and num_recv_tokens < 0;
     if (num_recv_tokens < 0)
         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[num_max_scaleup_ranks];
+    if (check_bounds) {
+        // Expansion updates the first E prefix entries in place, leaving the aligned total at E intact.
+        const int expanded_end = psum_num_recv_tokens_per_expert[kNumExpertsPerRank];
+        if (num_recv_tokens < 0 or num_recv_tokens > compact_capacity or expanded_end < 0 or expanded_end > expanded_capacity) {
+            printf("AFD receive exceeds bucket capacity: compact %d/%d, expanded %d/%d\n",
+                   num_recv_tokens, compact_capacity, expanded_end, expanded_capacity);
+            ptx::trap();
+            return;
+        }
+    }
 
     // Current rank indices should be maintained
     int current_rank_idx = -1, stored_psum_num_recv_tokens;
@@ -157,6 +169,8 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             dst_tensor_idx = i;
         } else if (kDoExpand and dst_expert_idx >= 0) {
             dst_tensor_idx = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
+            if (check_bounds and (dst_tensor_idx < 0 or dst_tensor_idx >= expanded_capacity))
+                ptx::trap();
         }
         __syncwarp();
 

@@ -1331,8 +1331,18 @@ private:
                 if (std::chrono::duration_cast<std::chrono::seconds>(now - start_cpu_time).count() > num_cpu_timeout_secs)
                     throw EPExceptionWithLineInfo("Dispatch CPU wait", get_buffer_info());
             }
+        } else if (is_recv and do_expand) {
+            // Expanded direct AFD sizes the local output for the round's receive bucket.
+            // The registered inbox and source-token encoding still use the constructor's wire capacity.
+            const int64_t compact_rows = static_cast<int64_t>(num_max_tokens_per_rank) * afd->num_attention_ranks;
+            const int64_t expert_rows = compact_rows * std::min(num_topk, num_local_experts);
+            const int64_t padding = static_cast<int64_t>(expert_alignment - 1) * num_local_experts;
+            const int64_t expanded_rows = math::align<int64_t>(expert_rows + padding, expert_alignment);
+            EP_HOST_ASSERT(compact_rows <= std::numeric_limits<int>::max() and expanded_rows <= std::numeric_limits<int>::max() and
+                           "Dispatch receive capacity exceeds int32");
+            num_recv_tokens = static_cast<int>(compact_rows);
+            num_expanded_tokens = static_cast<int>(expanded_rows);
         } else {
-            // Without CPU sync, reserve for every possible source row, regardless of a local AFD receive bucket.
             num_recv_tokens = wire_token_capacity * (is_recv ? afd->num_attention_ranks : max_num_ranks);
             num_expanded_tokens = num_recv_tokens * std::min(num_topk, num_local_experts);
             num_expanded_tokens += (expert_alignment - 1) * num_local_experts;
@@ -1429,6 +1439,7 @@ private:
                                       channel_linked_list_ptr,
                                       num_unaligned_recv_tokens_per_expert_ptr,
                                       do_cpu_sync ? num_recv_tokens : -1, max_num_scaleup_ranks, wire_token_capacity,
+                                      num_recv_tokens, num_expanded_tokens,
                                       num_hidden_bytes,
                                       num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
                                       num_experts_per_rank, num_topk, expert_alignment,

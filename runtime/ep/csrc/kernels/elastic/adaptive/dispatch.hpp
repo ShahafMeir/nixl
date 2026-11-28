@@ -260,6 +260,7 @@ public:
         int* channel_linked_list;
         int* num_unaligned_recv_tokens_per_expert;
         int num_recv_tokens, num_max_scaleup_ranks;
+        int compact_capacity, expanded_capacity;
         int recv_sf_token_stride, recv_sf_hidden_stride;
         const topology::EPTopology* topology;
         int num_max_tokens_per_rank;
@@ -295,7 +296,8 @@ static void __instantiate_kernel() {{
                                                  args.num_recv_tokens, args.num_max_scaleup_ranks,
                                                  args.recv_sf_token_stride, args.recv_sf_hidden_stride,
                                                  args.topology,
-                                                 args.num_max_tokens_per_rank));
+                                                 args.num_max_tokens_per_rank,
+                                                 args.compact_capacity, args.expanded_capacity));
     }
 };
 
@@ -308,6 +310,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           int* channel_linked_list,
                                           int* num_unaligned_recv_tokens_per_expert,
                                           const int& num_recv_tokens, const int& num_max_scaleup_ranks, const int& num_max_tokens_per_rank,
+                                          const int& compact_capacity, const int& expanded_capacity,
                                           const int& num_hidden_bytes,
                                           const int& num_sf_packs, const int& recv_sf_token_stride, const int& recv_sf_hidden_stride,
                                           const int& num_experts_per_rank, const int& num_topk, const int& expert_alignment,
@@ -338,6 +341,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
         .channel_linked_list = channel_linked_list,
         .num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert,
         .num_recv_tokens = num_recv_tokens, .num_max_scaleup_ranks = num_max_scaleup_ranks,
+        .compact_capacity = compact_capacity, .expanded_capacity = expanded_capacity,
         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,

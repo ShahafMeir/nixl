@@ -106,8 +106,8 @@ class EPHandle:
         recv_src_metadata: source token indices and buffer slot indices.
         token_metadata_at_forward: per-channel forwarded token metadata (allocated in both modes, written in hybrid mode).
         channel_linked_list: per-channel per-scaleup-peer linked list (allocated in both modes, written in hybrid mode).
-        num_recv_tokens: the total number of received tokens (the worst case of the declared maximum world unless
-            `recv_count_is_exact`).
+        num_recv_tokens: the total number of received tokens when `recv_count_is_exact`. Otherwise,
+            the allocated compact row capacity, which follows the receive bucket for expanded AFD receives.
         recv_count_is_exact: whether `num_recv_tokens` is the real count (the dispatch had a CPU sync).
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
     """
@@ -1677,9 +1677,12 @@ class ElasticBuffer:
         The default returns None for weights. Compact receive also returns local expert IDs.
 
         With do_cpu_sync=False, compact storage reserves the configured
-        capacity times the number of attention ranks. Expanded storage also
-        reserves the worst-case expert selections and alignment padding.
-        Use the handle's device counts to identify valid rows.
+        capacity times the number of attention ranks. Expanded storage uses
+        num_max_tokens_per_rank as the per-attention-rank receive bucket,
+        defaulting to the configured capacity, and reserves worst-case
+        expert selections and alignment padding. Choose a bucket that covers
+        every sender's token count for the round. The bucket is fixed during
+        graph replay. Use the handle's device counts to identify valid rows.
         """
         bucket, alignment, num_sms = self._afd_dispatch_options(
             num_max_tokens_per_rank, expert_alignment

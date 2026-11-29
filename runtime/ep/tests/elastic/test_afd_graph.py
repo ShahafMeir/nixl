@@ -171,7 +171,11 @@ def check_bucket_rejected(buf, bucket, options):
     except RuntimeError as error:
         if not any(
             message in str(error).lower()
-            for message in ("launch failure", "illegal instruction", "device-side assert")
+            for message in (
+                "launch failure",
+                "illegal instruction",
+                "device-side assert",
+            )
         ):
             raise
         print("AFD rejected the undersized FFN receive bucket", flush=True)
@@ -226,7 +230,7 @@ def run_sender_bucket(rank, finished):
     x = x.expand(-1, HIDDEN).contiguous()
     opts = {"do_expand": True, "expert_alignment": 1}
 
-    for fp8 in ((False,) if finished is not None else (False, True)):
+    for fp8 in (False,) if finished is not None else (False, True):
         buf = ep.ElasticBuffer(
             group=group,
             role=ep.AFDRole.ATTENTION if source else ep.AFDRole.FFN,

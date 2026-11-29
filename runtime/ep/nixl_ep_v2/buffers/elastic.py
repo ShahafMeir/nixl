@@ -1680,9 +1680,9 @@ class ElasticBuffer:
         capacity times the number of attention ranks. Expanded storage uses
         num_max_tokens_per_rank as the per-attention-rank receive bucket,
         defaulting to the configured capacity, and reserves worst-case
-        expert selections and alignment padding. Choose a bucket that covers
-        every sender's token count for the round. The bucket is fixed during
-        graph replay. Use the handle's device counts to identify valid rows.
+        expert selections and alignment padding. The bucket must cover the rows
+        each Attention rank routes to this FFN. The bucket is fixed during graph
+        replay. Use the handle's device counts to identify valid rows.
         """
         bucket, alignment, num_sms = self._afd_dispatch_options(
             num_max_tokens_per_rank, expert_alignment

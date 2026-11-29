@@ -1237,6 +1237,8 @@ private:
 
         // Do dispatch into the buffers (with SM limitation)
         EP_HOST_ASSERT(num_sms <= jit::device_runtime->get_num_sms());
+        const int num_tokens_or_recv_bucket =
+            is_recv and do_expand and not do_cpu_sync ? num_max_tokens_per_rank : num_tokens;
         launch_dispatch(get_data_ptr(x), sf_ptr,
                         get_data_ptr<topk_idx_t>(topk_idx), topk_weights_ptr,
                         copied_topk_idx_ptr,
@@ -1245,7 +1247,7 @@ private:
                         psum_num_recv_tokens_per_expert.data_ptr<int>(),
                         num_unaligned_recv_tokens_per_expert_ptr,
                         token_metadata_at_forward_ptr,
-                        num_tokens, wire_token_capacity,
+                        num_tokens_or_recv_bucket, wire_token_capacity,
                         num_hidden_bytes,
                         num_sf_packs, sf_token_stride, sf_hidden_stride,
                         num_experts_per_rank, num_topk, expert_alignment,

@@ -56,7 +56,7 @@ public:
         int* psum_num_recv_tokens_per_expert;
         int* num_unaligned_recv_tokens_per_expert;
         int* token_metadata_at_forward;
-        int num_tokens;
+        int num_tokens_or_recv_bucket;
         int sf_token_stride, sf_hidden_stride;
         void* buffer; void* send_buffer;
         void* workspace; void* mapped_host_workspace;
@@ -101,7 +101,7 @@ static void __instantiate_kernel() {{
             args.psum_num_recv_tokens_per_expert,
             args.num_unaligned_recv_tokens_per_expert,
             args.token_metadata_at_forward,
-            args.num_tokens,
+            args.num_tokens_or_recv_bucket,
             args.sf_token_stride, args.sf_hidden_stride,
             args.buffer, args.send_buffer,
             args.workspace, args.mapped_host_workspace,
@@ -164,7 +164,7 @@ static void launch_dispatch(void* x, void* sf,
                             int* psum_num_recv_tokens_per_expert,
                             int* num_unaligned_recv_tokens_per_expert,
                             int* token_metadata_at_forward,
-                            const int& num_tokens, const int& num_max_tokens_per_rank,
+                            const int& num_tokens_or_recv_bucket, const int& num_max_tokens_per_rank,
                             const int& num_hidden_bytes,
                             const int& num_sf_packs, const int& sf_token_stride, const int& sf_hidden_stride,
                             const int& num_experts_per_rank, const int& num_topk, const int& expert_alignment,
@@ -198,7 +198,7 @@ static void launch_dispatch(void* x, void* sf,
         EP_HOST_ASSERT((zc_recv_sf == nullptr or (zc_sf_token_stride >= num_sf_packs and zc_sf_hidden_stride == 1)) and "Zero copy stores row-major SF rows");
         EP_HOST_ASSERT(zc_count_matrix != nullptr and zc_count_matrix_rows >= num_max_scaleup_ranks and zc_count_row_stride >= num_max_scaleout_ranks * num_max_scaleup_ranks * (1 + num_experts_per_rank) and zc_count_row_stride % 4 == 0 and "The count matrix is too small for the declared world");
         EP_HOST_ASSERT(0 <= zc_slot_idx and zc_slot_idx < layout::WorkspaceLayout::kNumMaxZeroCopySlots and "Bad zero-copy slot index");
-        EP_HOST_ASSERT(num_tokens + 1 < (1 << layout::WorkspaceLayout::kNumZcCountBits) and "The count word holds `count + 1` in 20 bits");
+        EP_HOST_ASSERT(num_tokens_or_recv_bucket + 1 < (1 << layout::WorkspaceLayout::kNumZcCountBits) and "The count word holds `count + 1` in 20 bits");
         EP_HOST_ASSERT(static_cast<int64_t>(num_max_scaleup_ranks) * math::ceil_div(num_max_scaleout_ranks * num_max_scaleup_ranks * (1 + num_experts_per_rank), 4) <= 64 * static_cast<int64_t>(num_threads) and "The declared world's count rows exceed the sweep's chunk budget");
     } else {
         EP_HOST_ASSERT(zc_recv_x == nullptr and zc_count_matrix == nullptr and "Arena pointers without `zero_copy`");
@@ -220,7 +220,7 @@ static void launch_dispatch(void* x, void* sf,
         .psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert,
         .num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert,
         .token_metadata_at_forward = token_metadata_at_forward,
-        .num_tokens = num_tokens,
+        .num_tokens_or_recv_bucket = num_tokens_or_recv_bucket,
         .sf_token_stride = sf_token_stride, .sf_hidden_stride = sf_hidden_stride,
         .buffer = buffer, .send_buffer = send_buffer,
         .workspace = workspace, .mapped_host_workspace = mapped_host_workspace,

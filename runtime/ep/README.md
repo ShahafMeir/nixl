@@ -40,6 +40,11 @@ Set `num_slots` on the buffer to schedule overlapping exchanges. Use the same
 to the matching combine. With multiple slots, wait for the event returned by
 `combine_recv` before consuming the output on the current CUDA stream.
 
+Across NVLink domains, hybrid AFD uses same-position relays to reach remote
+FFN ranks. Use the directional dispatch and combine methods described above.
+Hybrid AFD supports one or two slots. Ranks can use a different shared bucket
+for each slot. A captured CUDA graph reuses the bucket captured for that slot.
+
 ## Buffer initialization
 
 Create an `ElasticBuffer` from an initialized PyTorch process group:

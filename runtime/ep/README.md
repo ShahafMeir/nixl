@@ -427,3 +427,30 @@ device-header changes, clear the existing cache or set `NIXL_EP_JIT_CACHE_DIR` t
 directory dedicated to the new dependency builds before starting the process.
 This requirement also applies to persistent or shared caches across container
 images.
+
+## AFD communication benchmark
+
+From `runtime/ep`, run the screen on four GPUs in one NVLink domain:
+
+```bash
+python -m benchmarks.afd.screen --nproc 4 --repeats 3 --output /tmp/afd.json -- \
+    --execution eager --payload bf16 --hybrid off --routing random --tokens 1 32 128 2048
+```
+
+The screen uses nixlEP as its control. Each repeat launches nixlEP, afdEP, and
+FastAFD in fresh processes on the same GPUs. The two reference arms require
+afdEP with its vendored DeepEP transport. The FastAFD arm runs the FastAFD
+DeepEP M2N contract using that transport. The example runs all arms eagerly with host
+receive-count reads disabled during timing. For a separate graph-replay screen,
+select `--execution graph`; each arm warms up and captures before timing. Use a repeat count divisible by
+three to give each arm equal time in each launch-order position.
+The nixlEP arm uses the installed NIXL-EP V2 runtime. For a nixlEP-only screen,
+pass `--arms '{"nixlep":{}}'` before the `--` separator.
+
+Read the per-repeat JSON alongside the summary to compare routes, receive
+layouts, and the maximum attention-rank CUDA-event time. All three arms default to expert-major output, expert alignment 128, and
+prefilled BF16 replies prepared outside timing. Select BF16 or prequantized
+block-128 FP8 dispatch with `--payload`. To reproduce the compact nixlEP
+baseline, pass `--arms '{"nixlep":{"receive_layout":"compact"}}'` before the
+`--` separator. That arm counts local expert selections and materializes a
+BF16 reply per compact row inside the timed exchange.

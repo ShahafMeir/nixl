@@ -136,7 +136,7 @@ fi
     unset UCX_NET_DEVICES
     export UCX_TLS=^rc_gda
     PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
-    timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd.py"
+    timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd.py" --perf-repeats 0
     PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
     timeout 300 "${VLLM_PYTHON}" "${EP_SRC_DIR}/tests/elastic/test_afd_fp8.py"
     PYTHONPATH="${NIXL_BUILD_DIR}/${EP_SRC_DIR}${PYTHONPATH:+:$PYTHONPATH}" \

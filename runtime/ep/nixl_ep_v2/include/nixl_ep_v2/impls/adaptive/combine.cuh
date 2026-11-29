@@ -64,134 +64,6 @@ __device__ __forceinline__ void reduce_local_combine_row(
     __syncwarp();
 }
 
-template <int kNumHiddenBytes, int kNumTopk, typename PeerPtr>
-__device__ __forceinline__ void write_expanded_combine_replies(
-    nv_bfloat16* x, const layout::BufferLayout<false>& scaleup_buffer, const layout::TokenLayout& tma_buffer,
-    ptx::mbarrier* mbarrier_ptr, ptx::arrival_phase& phase, int stored_topk_slot_idx,
-    int src_token_idx, int src_rank_idx, const PeerPtr& peer_ptr) {
-    #pragma unroll
-    for (int k = 0; k < kNumTopk; ++ k) {
-        const auto slot_idx = ptx::exchange(stored_topk_slot_idx, k);
-        if (slot_idx >= 0) {
-            const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-            const auto token_buffer = scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
-            if (ptx::elect_one_sync()) {
-                ptx::tma_store_wait();
-                ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
-                ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
-                ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
-                ptx::tma_store_1d(peer_ptr(token_buffer.get_base_ptr(), src_rank_idx),
-                                  tma_buffer.get_base_ptr(), kNumHiddenBytes);
-                ptx::tma_store_commit();
-            }
-            __syncwarp();
-        }
-    }
-}
-
-template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
-          int kHidden, int kNumHiddenBytes, int kNumTopk,
-          typename PeerPtr, typename AcquireReady>
-__device__ __forceinline__ void write_direct_combine_replies(
-    nv_bfloat16* x, float* topk_weights, int* src_metadata,
-    const layout::BufferLayout<false>& scaleup_buffer, const layout::TokenLayout& tma_buffer,
-    ptx::mbarrier* mbarrier_ptr, ptx::arrival_phase& phase,
-    int token_start_idx, int token_end_idx, int num_max_tokens_per_rank, int num_scaleup_ranks,
-    int scaleup_rank_idx, bool use_scaleup_rank_layout, int lane_idx,
-    const PeerPtr& peer_ptr, const AcquireReady& acquire_ready) {
-    constexpr bool kDoExpandedSend = not kAllowMultipleReduction and kUseExpandedLayout;
-
-    for (int i = token_start_idx; i < token_end_idx; ++ i) {
-        // Source token: rank from the global index, master top-k lane from the slot-relative field
-        constexpr int kMetadataStride = 2 + kNumTopk;
-        const int src_global_token_idx = __ldg(src_metadata + i * kMetadataStride);
-        const int src_token_idx = src_global_token_idx % num_max_tokens_per_rank;
-        const int src_rank_idx = src_global_token_idx / num_max_tokens_per_rank;
-        const int src_topk_idx = __ldg(src_metadata + i * kMetadataStride + 1) % kNumTopk;
-
-        // The destination's NVLink position: every remote store of this row sits behind `acquire_ready(dst_pos)` (all lanes of
-        // the warp, uniform); the no-reduce and reduce arms issue it after the row's local work so the wait overlaps it
-        const int dst_pos = src_rank_idx % num_scaleup_ranks;
-
-        // Destination row in the source rank's receive rows, addressed over NVLink
-        auto master_token_buffer = scaleup_buffer
-            .get_rank_buffer(use_scaleup_rank_layout ? scaleup_rank_idx : src_topk_idx)
-            .get_token_buffer(src_token_idx);
-        master_token_buffer.set_base_ptr(peer_ptr(master_token_buffer.get_base_ptr(), src_rank_idx));
-
-        // Hidden requirements
-        EP_STATIC_ASSERT(kHidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0, "Invalid hidden");
-
-        // Read source indices for expand mode
-        int stored_topk_slot_idx = -1;
-        if constexpr (kUseExpandedLayout) {
-            if (lane_idx < kNumTopk)
-                stored_topk_slot_idx = __ldg(src_metadata + i * kMetadataStride + (2 + lane_idx));
-            __syncwarp();
-        }
-
-        // 3 cases:
-        //  - no expand + no reduce, or expand + no reduce
-        //  - expand + reduce
-        //  - expand + send all
-        auto reduce_valid_mask = ptx::gather(stored_topk_slot_idx >= 0);
-        auto no_local_reduce = not kUseExpandedLayout or (kAllowMultipleReduction and __popc(reduce_valid_mask) == 1);
-        if (no_local_reduce) {
-            int token_idx_in_tensor = i;
-            if constexpr (kUseExpandedLayout)
-                token_idx_in_tensor = ptx::exchange(stored_topk_slot_idx, ptx::get_master_lane_idx(reduce_valid_mask));
-
-            // No reduce: the local payload load is issued first, the destination's ready is acquired while it lands,
-            // and only then does the elected lane (behind its own acquire) store the row
-            const bool is_elected = ptx::elect_one_sync();
-            if (is_elected) {
-                const auto load_ptr =
-                    math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
-                ptx::tma_store_wait();
-                ptx::tma_load_1d(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
-                ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
-            }
-            acquire_ready(dst_pos);
-            if (is_elected) {
-                ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
-                ptx::tma_store_1d(master_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), kNumHiddenBytes);
-                ptx::tma_store_commit();
-            }
-            __syncwarp();
-        } else if constexpr (kAllowMultipleReduction) {
-            reduce_local_combine_row<kNumHiddenBytes, kNumTopk>(
-                x, tma_buffer.get_base_ptr(), lane_idx, stored_topk_slot_idx, reduce_valid_mask);
-
-            // Issue TMA stores
-            acquire_ready(dst_pos);
-            if (ptx::elect_one_sync()) {
-                ptx::tma_store_1d(master_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), kNumHiddenBytes);
-                ptx::tma_store_commit();
-            }
-            __syncwarp();
-        } else {
-            // No local reduction, send all data (expanded send)
-            acquire_ready(dst_pos);
-            write_expanded_combine_replies<kNumHiddenBytes, kNumTopk>(
-                x, scaleup_buffer, tma_buffer, mbarrier_ptr, phase,
-                stored_topk_slot_idx, src_token_idx, src_rank_idx, peer_ptr);
-        }
-
-        // Write topk weights
-        if (not kDoExpandedSend and topk_weights != nullptr and lane_idx < kNumTopk) {
-            float value = 0;
-            if constexpr (kUseExpandedLayout) {
-                if (stored_topk_slot_idx >= 0)
-                    value = __ldg(topk_weights + stored_topk_slot_idx);
-            } else {
-                value = __ldg(topk_weights + (i * kNumTopk + lane_idx));
-            }
-            master_token_buffer.get_topk_weights_ptr()[lane_idx] = value;
-        }
-        __syncwarp();
-    }
-}
-
 // DeepSeek's hybrid combine on a fixed grid; rank decomposition and active block count come from the topology descriptor (`EPTopology`)
 // Elastic on the NIXL transport: masked positions have no linked list and get no tails, masked domains are not sent to (see `topology.cuh`)
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
@@ -334,80 +206,180 @@ adaptive_combine_impl(nv_bfloat16* x,
     // buffer. No forwarding stage, no linked list. A source rank is global
     // (`src_global_token_idx / num_max_tokens_per_rank`); its NVLink peer is its position `rank % num_scaleup_ranks`.
     EP_DEVICE_ASSERT(not is_direct or topo.num_live_scaleout_ranks() == 1);
-    if (is_direct) {
-        if constexpr (kDirection != kRecv) {
-            // Rotate the warp index by the rank so that peers spread their writes (as DeepSeek's direct kernel does)
-            const auto rotated_warp_idx = (warp_idx + scaleup_rank_idx) % kNumWarps;
-            const auto global_warp_idx = comm::cross_sm_warp_idx(sm_idx, rotated_warp_idx, topo.num_active_sms);
+    if (is_direct && kDirection != kRecv) {
+        // Rotate the warp index by the rank so that peers spread their writes (as DeepSeek's direct kernel does)
+        const auto rotated_warp_idx = (warp_idx + scaleup_rank_idx) % kNumWarps;
+        const auto global_warp_idx = comm::cross_sm_warp_idx(sm_idx, rotated_warp_idx, topo.num_active_sms);
 
-            // Expanding send mode must not be backward
-            if constexpr (kDoExpandedSend)
-                EP_DEVICE_ASSERT(topk_weights == nullptr);
+        // Expanding send mode must not be backward
+        if constexpr (kDoExpandedSend)
+            EP_DEVICE_ASSERT(topk_weights == nullptr);
 
-            // The source rank's address of one of our symmetric pointers (direct mode: every peer reachable with stores)
-            const auto peer_ptr = [&](void* ptr, const int& src_rank_idx) {
-                if constexpr (kDirection == kSend)
-                    EP_DEVICE_ASSERT(src_rank_idx >= 0 && src_rank_idx / num_scaleup_ranks == scaleout_rank_idx &&
-                                     topology::is_scaleup_live<kNumMaxScaleupRanks>(topo, src_rank_idx % num_scaleup_ranks));
-                if constexpr (kDirection == kSend) {
-                    const int pos = src_rank_idx % num_scaleup_ranks;
-                    const auto offset = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(buffer);
-                    return afd_inbox_record(transport, topo, scaleup_peer_id(pos), offset);
+        // The source rank's address of one of our symmetric pointers (direct mode: every peer reachable with stores)
+        const auto peer_ptr = [&](void* ptr, const int& src_rank_idx) {
+            if constexpr (kDirection == kSend)
+                EP_DEVICE_ASSERT(src_rank_idx >= 0 && src_rank_idx / num_scaleup_ranks == scaleout_rank_idx &&
+                                 topology::is_scaleup_live<kNumMaxScaleupRanks>(topo, src_rank_idx % num_scaleup_ranks));
+            if constexpr (kDirection == kSend) {
+                const int pos = src_rank_idx % num_scaleup_ranks;
+                const auto offset = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(buffer);
+                return afd_inbox_record(transport, topo, scaleup_peer_id(pos), offset);
+            }
+            const auto dst_ptr = transport.get_p2p_ptr(ptr, scaleup_peer_id(src_rank_idx % num_scaleup_ranks));
+            EP_DEVICE_ASSERT(dst_ptr != nullptr and "Direct mode needs every live peer reachable with stores");
+            return dst_ptr;
+        };
+
+        // Do TMA writes into the remote buffers. Static partition (`dynamic_take` off): one contiguous chunk of
+        // ceil(N / W) rows per warp over the W active warps, as before. Dynamic take: chunks of `chunk_rows` rows
+        // (a quarter of a warp's share, 1 to kNumMaxChunkRows), the first chunk per warp static, the rest from a
+        // rank-wide counter when the previous chunk's stores are committed; the chunk sequence is interleaved over
+        // the source-rank regions of the received rows (rows are grouped by source position) and rotated per rank,
+        // so a rank's writes spread over all its destinations at every moment and peers start on different ones.
+        // Chunks that fit one wave take no atomic. The counter is zero at rest (zeroed by the end sequence below)
+        constexpr int kNumMaxChunkRows = 8, kNumChunkWaves = 4;
+        const int num_total_warps = topo.num_active_sms * kNumWarps;
+        const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, num_total_warps);
+        const int dyn_chunk_rows = max(1, min(kNumMaxChunkRows, num_reduced_tokens / (kNumChunkWaves * num_total_warps)));
+        const int dyn_num_chunks = math::ceil_div(num_reduced_tokens, dyn_chunk_rows);
+        const bool take_chunks = dynamic_take and dyn_num_chunks > num_total_warps;
+        const int chunk_rows = take_chunks ? dyn_chunk_rows : num_tokens_per_warp;
+        const int num_chunks = chunk_rows > 0 ? math::ceil_div(num_reduced_tokens, chunk_rows) : 0;
+        // Interleaving: the chunk sequence index `c` maps to region (c + rank) mod G, chunk c / G inside it, G = positions;
+        // indices past the last chunk (an uneven last region) are skipped, so the sequence runs to G x per-region chunks
+        const int num_regions = take_chunks ? num_scaleup_ranks : 1;
+        const int chunks_per_region = math::ceil_div(num_chunks, num_regions);
+        const int num_sequence = num_regions * chunks_per_region;
+        const auto next_chunk = [&]() {
+            if (not take_chunks)
+                return num_sequence;   // the static form: one chunk per warp
+            int next = 0;
+            if (lane_idx == 0)
+                next = num_total_warps + static_cast<int>(atomicAdd(workspace_layout.get_take_counter_ptr(1), 1u));
+            return __shfl_sync(0xffffffff, next, 0);
+        };
+        // The positions whose READY this warp has acquired (every lane acquires: the lanes that store weights and the elected
+        // lane that stores the row are all behind their own acquire)
+        comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
+        const auto acquire_ready = [&](const int& pos) {
+            comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(acquired_ready, workspace_layout, topo, pos);
+        };
+        const int reply_rank_idx = kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
+        for (int chunk = global_warp_idx; chunk < num_sequence; chunk = next_chunk()) {
+            const int mapped_chunk = take_chunks ?
+                ((chunk % num_regions + scaleup_rank_idx) % num_regions) * chunks_per_region + chunk / num_regions : chunk;
+            if (mapped_chunk >= num_chunks)
+                continue;
+            const int token_start_idx = mapped_chunk * chunk_rows;
+            const int token_end_idx = min(token_start_idx + chunk_rows, num_reduced_tokens);
+            for (int i = token_start_idx; i < token_end_idx; ++ i) {
+                // Source token: rank from the global index, master top-k lane from the slot-relative field
+                constexpr int kMetadataStride = 2 + kNumTopk;
+                const int src_global_token_idx = __ldg(src_metadata + i * kMetadataStride);
+                const int src_token_idx = src_global_token_idx % num_max_tokens_per_rank;
+                const int src_rank_idx = src_global_token_idx / num_max_tokens_per_rank;
+                const int src_topk_idx = __ldg(src_metadata + i * kMetadataStride + 1) % kNumTopk;
+
+                // The destination's NVLink position: every remote store of this row sits behind `acquire_ready(dst_pos)` (all lanes of
+                // the warp, uniform); the no-reduce and reduce arms issue it after the row's local work so the wait overlaps it
+                const int dst_pos = src_rank_idx % num_scaleup_ranks;
+
+                // Destination row in the source rank's receive rows, addressed over NVLink
+                auto master_token_buffer = scaleup_buffer
+                    .get_rank_buffer(use_scaleup_rank_layout ? reply_rank_idx : src_topk_idx)
+                    .get_token_buffer(src_token_idx);
+                master_token_buffer.set_base_ptr(peer_ptr(master_token_buffer.get_base_ptr(), src_rank_idx));
+
+                // Hidden requirements
+                EP_STATIC_ASSERT(kHidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0, "Invalid hidden");
+
+                // Read source indices for expand mode
+                int stored_topk_slot_idx = -1;
+                if constexpr (kUseExpandedLayout) {
+                    if (lane_idx < kNumTopk)
+                        stored_topk_slot_idx = __ldg(src_metadata + i * kMetadataStride + (2 + lane_idx));
+                    __syncwarp();
                 }
-                const auto dst_ptr = transport.get_p2p_ptr(ptr, scaleup_peer_id(src_rank_idx % num_scaleup_ranks));
-                EP_DEVICE_ASSERT(dst_ptr != nullptr and "Direct mode needs every live peer reachable with stores");
-                return dst_ptr;
-            };
 
-            // Do TMA writes into the remote buffers. Static partition (`dynamic_take` off): one contiguous chunk of
-            // ceil(N / W) rows per warp over the W active warps, as before. Dynamic take: chunks of `chunk_rows` rows
-            // (a quarter of a warp's share, 1 to kNumMaxChunkRows), the first chunk per warp static, the rest from a
-            // rank-wide counter when the previous chunk's stores are committed; the chunk sequence is interleaved over
-            // the source-rank regions of the received rows (rows are grouped by source position) and rotated per rank,
-            // so a rank's writes spread over all its destinations at every moment and peers start on different ones.
-            // Chunks that fit one wave take no atomic. The counter is zero at rest (zeroed by the end sequence below)
-            constexpr int kNumMaxChunkRows = 8, kNumChunkWaves = 4;
-            const int num_total_warps = topo.num_active_sms * kNumWarps;
-            const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, num_total_warps);
-            const int dyn_chunk_rows = max(1, min(kNumMaxChunkRows, num_reduced_tokens / (kNumChunkWaves * num_total_warps)));
-            const int dyn_num_chunks = math::ceil_div(num_reduced_tokens, dyn_chunk_rows);
-            const bool take_chunks = dynamic_take and dyn_num_chunks > num_total_warps;
-            const int chunk_rows = take_chunks ? dyn_chunk_rows : num_tokens_per_warp;
-            const int num_chunks = chunk_rows > 0 ? math::ceil_div(num_reduced_tokens, chunk_rows) : 0;
-            // Interleaving: the chunk sequence index `c` maps to region (c + rank) mod G, chunk c / G inside it, G = positions;
-            // indices past the last chunk (an uneven last region) are skipped, so the sequence runs to G x per-region chunks
-            const int num_regions = take_chunks ? num_scaleup_ranks : 1;
-            const int chunks_per_region = math::ceil_div(num_chunks, num_regions);
-            const int num_sequence = num_regions * chunks_per_region;
-            const auto next_chunk = [&]() {
-                if (not take_chunks)
-                    return num_sequence;   // the static form: one chunk per warp
-                int next = 0;
-                if (lane_idx == 0)
-                    next = num_total_warps + static_cast<int>(atomicAdd(workspace_layout.get_take_counter_ptr(1), 1u));
-                return __shfl_sync(0xffffffff, next, 0);
-            };
-            // The positions whose READY this warp has acquired (every lane acquires: the lanes that store weights and the elected
-            // lane that stores the row are all behind their own acquire)
-            comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
-            const auto acquire_ready = [&](const int& pos) {
-                comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(acquired_ready, workspace_layout, topo, pos);
-            };
-            for (int chunk = global_warp_idx; chunk < num_sequence; chunk = next_chunk()) {
-                const int mapped_chunk = take_chunks ?
-                    ((chunk % num_regions + scaleup_rank_idx) % num_regions) * chunks_per_region + chunk / num_regions : chunk;
-                if (mapped_chunk >= num_chunks)
-                    continue;
-                const int token_start_idx = mapped_chunk * chunk_rows;
-                const int token_end_idx = min(token_start_idx + chunk_rows, num_reduced_tokens);
-                write_direct_combine_replies<kUseExpandedLayout, kAllowMultipleReduction, kHidden, kNumHiddenBytes, kNumTopk>(
-                    x, topk_weights, src_metadata, scaleup_buffer, tma_buffer, mbarrier_ptr, phase,
-                    token_start_idx, token_end_idx, num_max_tokens_per_rank, num_scaleup_ranks,
-                    kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx,
-                    use_scaleup_rank_layout, lane_idx, peer_ptr, acquire_ready);
+                // 3 cases:
+                //  - no expand + no reduce, or expand + no reduce
+                //  - expand + reduce
+                //  - expand + send all
+                auto reduce_valid_mask = ptx::gather(stored_topk_slot_idx >= 0);
+                auto no_local_reduce = not kUseExpandedLayout or (kAllowMultipleReduction and __popc(reduce_valid_mask) == 1);
+                if (no_local_reduce) {
+                    int token_idx_in_tensor = i;
+                    if constexpr (kUseExpandedLayout)
+                        token_idx_in_tensor = ptx::exchange(stored_topk_slot_idx, ptx::get_master_lane_idx(reduce_valid_mask));
+
+                    // No reduce: the local payload load is issued first, the destination's ready is acquired while it lands,
+                    // and only then does the elected lane (behind its own acquire) store the row
+                    const bool is_elected = ptx::elect_one_sync();
+                    if (is_elected) {
+                        const auto load_ptr =
+                            math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
+                        ptx::tma_store_wait();
+                        ptx::tma_load_1d(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
+                        ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
+                    }
+                    acquire_ready(dst_pos);
+                    if (is_elected) {
+                        ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
+                        ptx::tma_store_1d(master_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), kNumHiddenBytes);
+                        ptx::tma_store_commit();
+                    }
+                    __syncwarp();
+                } else if constexpr (kAllowMultipleReduction) {
+                    reduce_local_combine_row<kNumHiddenBytes, kNumTopk>(
+                        x, tma_buffer.get_base_ptr(), lane_idx, stored_topk_slot_idx, reduce_valid_mask);
+
+                    // Issue TMA stores
+                    acquire_ready(dst_pos);
+                    if (ptx::elect_one_sync()) {
+                        ptx::tma_store_1d(master_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), kNumHiddenBytes);
+                        ptx::tma_store_commit();
+                    }
+                    __syncwarp();
+                } else {
+                    // No local reduction, send all data (expanded send)
+                    acquire_ready(dst_pos);
+                    #pragma unroll
+                    for (int k = 0; k < kNumTopk; ++ k) {
+                        const auto slot_idx = ptx::exchange(stored_topk_slot_idx, k);
+                        if (slot_idx >= 0) {
+                            const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
+                            const auto token_buffer = scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
+                            if (ptx::elect_one_sync()) {
+                                ptx::tma_store_wait();
+                                ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
+                                ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
+                                ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
+                                ptx::tma_store_1d(peer_ptr(token_buffer.get_base_ptr(), src_rank_idx),
+                                                  tma_buffer.get_base_ptr(), kNumHiddenBytes);
+                                ptx::tma_store_commit();
+                            }
+                            __syncwarp();
+                        }
+                    }
+                }
+
+                // Write topk weights
+                if (not kDoExpandedSend and topk_weights != nullptr and lane_idx < kNumTopk) {
+                    float value = 0;
+                    if constexpr (kUseExpandedLayout) {
+                        if (stored_topk_slot_idx >= 0)
+                            value = __ldg(topk_weights + stored_topk_slot_idx);
+                    } else {
+                        value = __ldg(topk_weights + (i * kNumTopk + lane_idx));
+                    }
+                    master_token_buffer.get_topk_weights_ptr()[lane_idx] = value;
+                }
+                __syncwarp();
             }
         }
+    }
 
+    if (is_direct) {
         // End sequence: the block's flush and grid arrival; the last block's first warp zeroes the take counter, exchanges the
         // ARRIVED words and triggers the reduce epilogue
         const bool is_last = comm::active_grid_arrive<kNumThreads, kEndBarrierIndex>(workspace_layout.get_active_grid_barrier_ptr(), topo.num_active_sms);

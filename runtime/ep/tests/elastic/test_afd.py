@@ -4,10 +4,11 @@
 """Single-domain eager BF16 AFD. Run with four visible GPUs.
 
 python tests/elastic/test_afd.py
-python tests/elastic/test_afd.py --layouts AF,AFA
+python tests/elastic/test_afd.py --layouts AF,AFA --perf-repeats 10
 """
 
 import argparse
+import statistics
 import time
 from unittest import TestCase
 
@@ -155,7 +156,37 @@ def wrong_role(fn, *args):
         fn(*args)
 
 
-def run(me, layout, weighted):
+def benchmark(buf, me, attention, ffn, repeats):
+    """Local round duration. Eager receive includes the host count read."""
+    x, ids, weights = inputs(me, 5, attention, ffn)
+    samples = []
+    for i in range(repeats + 2):
+        dist.barrier()
+        start = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+        start.record()
+        if me in attention:
+            handle, _ = buf.dispatch_send(x, ids, weights)
+            buf.combine_recv(handle)
+        else:
+            received, _, _, handle, _ = buf.dispatch_recv()
+            buf.combine_send(received, handle)
+        stop.record()
+        stop.synchronize()
+        if i >= 2:
+            samples.append(1000 * start.elapsed_time(stop))
+    all_samples = [None] * dist.get_world_size()
+    dist.all_gather_object(all_samples, samples)
+    if me == 0:
+        worst = [max(all_samples[a][i] for a in attention) for i in range(repeats)]
+        print(
+            f"AFD-BF16 attention={attention} ffn={ffn} attention_round_us={worst} "
+            f"median_us={statistics.median(worst):.2f}",
+            flush=True,
+        )
+
+
+def run(me, layout, repeats, weighted):
     rank, _, group = init_dist(me, len(layout))
     attention = [r for r, role in enumerate(layout) if role == "A"]
     ffn = [r for r, role in enumerate(layout) if role == "F"]
@@ -286,6 +317,8 @@ def run(me, layout, weighted):
                 buf.combine_send(replies, handle)
                 assert handle.num_recv_tokens_device.item() == count
     torch.cuda.synchronize()
+    if repeats:
+        benchmark(buf, rank, attention, ffn, repeats)
     dist.barrier()
     buf.destroy()
     if layout == "FAFA":
@@ -298,9 +331,14 @@ def run(me, layout, weighted):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layouts", default="AF,FAF,AFA,FAFA")
+    parser.add_argument("--perf-repeats", type=int, default=5)
     args = parser.parse_args()
     for layout in args.layouts.split(","):
         assert set(layout) == {"A", "F"}, layout
-        torch.multiprocessing.spawn(run, args=(layout, True), nprocs=len(layout))
+        torch.multiprocessing.spawn(
+            run, args=(layout, args.perf_repeats, True), nprocs=len(layout)
+        )
         if layout == "AF":
-            torch.multiprocessing.spawn(run, args=(layout, False), nprocs=len(layout))
+            torch.multiprocessing.spawn(
+                run, args=(layout, 0, False), nprocs=len(layout)
+            )

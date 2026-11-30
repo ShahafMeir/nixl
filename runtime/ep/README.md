@@ -35,6 +35,11 @@ handle. FFN ranks call `dispatch_recv`, compute the expert outputs, and return
 preweighted BF16 replies with `combine_send`. For each dispatch, all endpoints
 use the same `num_max_tokens_per_rank` bucket, up to the configured capacity.
 
+Set `num_slots` on the buffer to schedule overlapping exchanges. Use the same
+`slot` on the sending and receiving endpoints of each dispatch. Pass its handle
+to the matching combine. With multiple slots, wait for the event returned by
+`combine_recv` before consuming the output on the current CUDA stream.
+
 ## Buffer initialization
 
 Create an `ElasticBuffer` from an initialized PyTorch process group:

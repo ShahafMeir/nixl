@@ -98,6 +98,13 @@ adaptive_dispatch_impl(
 
     // The transport context comes from the topology descriptor (`EPTopology`), not from the launch
     const auto ctx = nixl::load_context(topo.transport);
+    uint64_t inbox_slot_offset = 0;
+    if constexpr (kDirection == kSend) {
+        if (topo.afd->num_slots > 1) {
+            const auto bank = (static_cast<uint8_t*>(workspace) - static_cast<uint8_t*>(ctx.local_base)) / topo.afd->workspace_stride;
+            inbox_slot_offset = bank * topo.afd->dispatch_stride;
+        }
+    }
 
     // Runtime topology-derived values (compile-time constants in the hybrid kernel)
     const int num_scaleout_ranks = topo.num_scaleout_ranks, num_scaleup_ranks = topo.num_scaleup_ranks;
@@ -1086,7 +1093,7 @@ adaptive_dispatch_impl(
                     void* dst_ptr;
                     if constexpr (kDirection == kSend) {
                         const auto row = static_cast<int64_t>(topo.afd->role_index[scaleup_rank_idx]) * recv_buffer.num_max_tokens_per_rank + stored_dst_slot_idx;
-                        dst_ptr = afd_inbox_record(transport, topo, peer, row * recv_buffer.get_num_bytes_per_token());
+                        dst_ptr = afd_inbox_record(transport, topo, peer, inbox_slot_offset + row * recv_buffer.get_num_bytes_per_token());
                     } else {
                         dst_ptr = transport.get_p2p_ptr(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(), peer);
                         EP_DEVICE_ASSERT(dst_ptr != nullptr and "Direct mode needs every live peer reachable with stores");

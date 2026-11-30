@@ -22,7 +22,9 @@ import functools
 import math
 import os
 import pickle
+from dataclasses import dataclass
 from datetime import timedelta
+from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import torch
@@ -45,6 +47,19 @@ from ..utils.nixl_bootstrap import NixlBootstrap, resolve_bootstrap_store
 from ..utils.semantic import value_or, weak_lru
 
 
+class AFDRole(str, Enum):
+    ATTENTION = "attention"
+    FFN = "ffn"
+
+
+@dataclass(frozen=True)
+class _AFDEndpoint:
+    role: AFDRole
+    num_bytes: Optional[int]
+    domain: Optional[int]
+    position: Optional[int]
+
+
 class EPHandle:
     """
     Communication handle returned by `ElasticBuffer.dispatch`.
@@ -53,9 +68,10 @@ class EPHandle:
     Attributes:
         do_expand: whether the expanding (one-token-per-expert-slot) layout is used.
         expert_alignment: align the number of tokens received by each local expert to this variable.
-        num_max_tokens_per_rank: the maximum number of tokens per rank, all the ranks must hold the same value.
+        num_max_tokens_per_rank: the call's token bucket. All ranks in a dispatch use the same bucket.
         num_sms: the SM count used during dispatch (reused in combine).
-        topk_idx: cloned top-k expert indices from dispatch, `[num_tokens, num_topk]`.
+        topk_idx: cloned top-k expert indices from dispatch, `[num_tokens, num_topk]`. Receive-only FFN handles
+            use `recv_src_metadata` for combine and carry `None` here.
         psum_num_recv_tokens_per_scaleup_rank: inclusive prefix sum of deduplicated received token counts
             per scaleup rank, shape `[max_num_scaleup_ranks + 1]`. A token is counted once per rank even if
             multiple of its top-k experts land on the same rank. The last element equals the total number
@@ -73,8 +89,8 @@ class EPHandle:
         recv_src_metadata: source token indices and buffer slot indices.
         token_metadata_at_forward: per-channel forwarded token metadata (allocated in both modes, written in hybrid mode).
         channel_linked_list: per-channel per-scaleup-peer linked list (allocated in both modes, written in hybrid mode).
-        num_recv_tokens: the total number of received tokens (the worst case of the declared maximum world unless
-            `recv_count_is_exact`).
+        num_recv_tokens: the total number of received tokens when `recv_count_is_exact`. Otherwise,
+            the allocated compact row capacity, which follows the dispatch bucket.
         recv_count_is_exact: whether `num_recv_tokens` is the real count (the dispatch had a CPU sync).
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
     """
@@ -85,7 +101,7 @@ class EPHandle:
         expert_alignment: int,
         num_max_tokens_per_rank: int,
         num_sms: int,
-        topk_idx: torch.Tensor,
+        topk_idx: Optional[torch.Tensor],
         num_recv_tokens: int,
         num_expanded_tokens: int,
         num_recv_tokens_per_expert_list: list,
@@ -98,7 +114,7 @@ class EPHandle:
         recv_count_is_exact: bool,
     ):
         # NOTES: remember to copy the original users' input to prevent uncasual modifications on them
-        assert topk_idx is not None
+        # Receive-only FFN handles carry reverse routes in recv_src_metadata.
 
         self.do_expand = do_expand
         self.expert_alignment = expert_alignment
@@ -348,6 +364,10 @@ class ElasticBuffer:
         zc_use_fp8_dispatch: bool = False,
         zc_use_nvfp4_dispatch: bool = False,
         dynamic_take: Optional[bool] = False,
+        *,
+        role: Optional[AFDRole] = None,
+        max_attention_ranks: int = 0,
+        max_ffn_ranks: int = 0,
     ):
         """
         Initialize the elastic communication buffer.
@@ -367,7 +387,8 @@ class ElasticBuffer:
                 If left at 0 with explicit `num_bytes`, supply it when calling dispatch.
             hidden: the hidden dimension of each token.
             num_topk: the number of top-k experts per token for sizing payload capacity; 0 reserves for 32.
-            use_fp8_dispatch: whether to enable FP8 casting, with this, the received data will be a tuple of FP8 tensor and scaling factors.
+            use_fp8_dispatch: select the AFD dispatch wire format. Arena sizing reserves BF16 capacity. The
+                attention endpoint sends prequantized FP8 rows and FP32 scales when enabled, or BF16 rows by default.
             num_experts_per_rank: the fixed number of expert slots on every rank, in every live world: the expert count
                 of a world is its rank count times this, and slot `e` belongs to rank `e // num_experts_per_rank` of the
                 live world's packed numbering. Required (positive) for `dispatch` / `combine`; 0 for a buffer that only
@@ -379,6 +400,8 @@ class ElasticBuffer:
             num_gpu_timeout_secs: GPU-side timeout in seconds for GPU operations.
             explicitly_destroy: If this flag is set to True, you need to explicitly call `destroy()` to release resources;
                 otherwise, the resources will be released by the destructor.
+            max_attention_ranks: reserved attention membership for AFD dispatch inboxes.
+            max_ffn_ranks: reserved FFN membership for AFD replies.
             max_num_scaleout_ranks: the maximum number of scaleout ranks (NVLink domains) the buffer, the handles and
                 the kernels are sized for; 0 = the cohort's validated layout. The live world is any product subset of it.
             max_num_scaleup_ranks: likewise for the positions per domain, at most 128 (`kNumMaxScaleupRanksCap`).
@@ -402,11 +425,12 @@ class ElasticBuffer:
                 overwritten by the next dispatch into it: issue that dispatch after the slot's last reader (the GEMM,
                 and the combine through the handle); the returned tensors are views of the slot.
             zc_use_fp8_dispatch: with a zero-copy arena, lay the arena out for the FP8 wire (rows of `hidden` bytes plus their
-                scaling factors); the arena is BF16 by default. A zero-copy setting only: the staged dispatch takes its wire from
-                the payload, and `use_fp8_dispatch` above stays the review tip's size argument, which never touches the arena.
+                scaling factors); the arena is BF16 by default. A zero-copy setting only: regular EP staged dispatch takes its wire format
+                from the payload.
             zc_use_nvfp4_dispatch: with a zero-copy arena, lay the arena out for the NVFP4 wire (`hidden // 2` code bytes and
                 `hidden // 64` scale packs per row, `hidden % 64 == 0`); the two `zc_` flags exclude each other (also without an
                 arena, where neither lays anything out: `dispatch` accepts any wire's payload on any buffer).
+            role: fixed attention or FFN endpoint for AFD. The default enables regular EP.
             dynamic_take: the dynamic token take of the direct-mode kernels, OFF by default (`False`): the direct paths keep
                 their static token partition unless the caller asks for the take. `True` turns it on (measured faster or equal
                 at every batch size and active SM count on 1x16, where the static shares meet the per-SM egress arbitration
@@ -426,6 +450,8 @@ class ElasticBuffer:
             ), "num_zero_copy_slots > 0 needs the MoE sizes"
 
         # Some useful utilities
+        self.role = AFDRole(role) if role is not None else None
+        self._dispatch_topk = num_topk
         self.group = group
         if group is not None:
             if rank_idx not in (None, group.rank()) or num_ranks not in (
@@ -460,17 +486,29 @@ class ElasticBuffer:
             "elastic-buffer",
             timeout_seconds=store_timeout_secs,
         )
+        afd_config = None
+        if self.role is not None:
+            afd_config = _AFDEndpoint(
+                self.role, num_bytes, scaleout_rank_idx, scaleup_rank_idx
+            )
         self._nixl_bootstrap = NixlBootstrap(
             bootstrap_store,
             self.rank_idx,
             self.num_ranks,
             namespace=namespace,
+            afd_config=afd_config,
             num_scaleup_ranks=num_group_scaleup_ranks,
             timeout_seconds=store_timeout_secs,
         )
         num_group_scaleout_ranks = cast(int, self._nixl_bootstrap.num_scaleout_ranks)
         num_group_scaleup_ranks = cast(int, self._nixl_bootstrap.num_scaleup_ranks)
 
+        if self.role is not None:
+            configs = self._nixl_bootstrap.afd_configs
+            if {config.role for config in configs} != set(AFDRole):
+                raise ValueError(
+                    "AFD needs at least one attention rank and one FFN rank"
+                )
         # The declared maximum world and this rank's coordinates in it: explicit values win, else the cohort's layout
         max_num_scaleout_ranks = cast(
             int, max_num_scaleout_ranks or num_group_scaleout_ranks
@@ -487,10 +525,40 @@ class ElasticBuffer:
             value_or(scaleup_rank_idx, self.rank_idx % num_group_scaleup_ranks),
         )
 
-        # Calculate buffer size (already 2 MB-aligned from hint functions / calculate_elastic_buffer_size)
-        if num_bytes is None:
-            # NOTES: we allow `num_topk == 0`, as the buffer size can also be calculated by number of ranks (maybe bigger though)
-            num_bytes = _C.calculate_elastic_buffer_size(
+        attention: list[int] = []
+        ffn: list[int] = []
+        if self.role is not None:
+            ranks: dict[AFDRole, list[int]] = {role: [] for role in AFDRole}
+            for rank, config in enumerate(configs):
+                domain = value_or(config.domain, rank // num_group_scaleup_ranks)
+                position = value_or(config.position, rank % num_group_scaleup_ranks)
+                ranks[config.role].append(domain * max_num_scaleup_ranks + position)
+            attention = sorted(ranks[AFDRole.ATTENTION])
+            ffn = sorted(ranks[AFDRole.FFN])
+            attention_count, ffn_count = len(attention), len(ffn)
+            max_attention_ranks = max_attention_ranks or attention_count
+            max_ffn_ranks = max_ffn_ranks or ffn_count
+            if (
+                num_group_scaleout_ranks != 1
+                or not connect_group
+                or deterministic
+                or num_zero_copy_slots > 0
+                or min(hidden, num_topk, num_experts_per_rank, num_max_tokens_per_rank)
+                <= 0
+            ):
+                raise ValueError(
+                    "AFD requires connected single-domain compact BF16 or FP8 buffers with positive dimensions"
+                )
+            if not (
+                attention_count <= max_attention_ranks <= max_num_scaleup_ranks
+                and ffn_count <= max_ffn_ranks <= max_num_scaleup_ranks
+            ):
+                raise ValueError(
+                    "AFD role bounds must cover membership within the declared domain"
+                )
+
+        def arena_size(role):
+            return _C.calculate_elastic_buffer_size(
                 max_num_scaleout_ranks,
                 max_num_scaleup_ranks,
                 num_max_tokens_per_rank,
@@ -498,7 +566,26 @@ class ElasticBuffer:
                 num_topk,
                 use_fp8_dispatch,
                 allow_multiple_reduction,
+                None if role is None else getattr(_C.AFDRole, role.name),
+                max_attention_ranks or 0,
+                max_ffn_ranks or 0,
             )
+
+        if self.role is not None:
+            sizes = {role: arena_size(role) for role in AFDRole}
+            alignment = _C.get_elastic_buffer_alignment()
+            for config in configs:
+                explicit = config.num_bytes
+                if explicit is not None and (
+                    explicit < sizes[config.role] or explicit % alignment
+                ):
+                    raise ValueError(
+                        "AFD explicit token arena is too small or misaligned"
+                    )
+            if num_bytes is None:
+                num_bytes = sizes[self.role]
+        elif num_bytes is None:
+            num_bytes = arena_size(None)
 
         # The arena's wire: bytes per row and scale-factor packs per row (what the kernels move), from the constructor's `zc_` flags
         assert not (
@@ -599,6 +686,7 @@ class ElasticBuffer:
             num_topk,
             num_max_tokens_per_rank,
             use_fp8_dispatch,
+            None if self.role is None else getattr(_C.AFDRole, self.role.name),
         )
 
         if num_zero_copy_slots > 0:
@@ -633,17 +721,21 @@ class ElasticBuffer:
 
         # Connect the whole cohort and make it the live world (the constructor is collective over the cohort)
         if connect_group:
-            infos = self._gather_group_peer_infos()
-            peers = [rid for rid in infos if rid != self.rank_id]
-            self.connect_ranks(
-                peers,
-                [infos[rid][0] for rid in peers],
-                [infos[rid][1] for rid in peers],
-            )
-            # The mode follows the cohort's domains (`mode_of`): direct iff the cohort is one NVLink domain
-            self.stage_topology(
-                num_active_sms=self.num_launch_sms, active_ranks=sorted(infos)
-            )
+            try:
+                infos = self._gather_group_peer_infos()
+                peers = [rid for rid in infos if rid != self.rank_id]
+                if peers:
+                    self.runtime.connect_ranks(
+                        peers,
+                        [infos[rid][0] for rid in peers],
+                        [infos[rid][1] for rid in peers],
+                    )
+                self._stage(None, self.num_launch_sms, sorted(infos), attention, ffn)
+            except BaseException:
+                if self.role is not None:
+                    self.runtime.destroy()
+                    self.runtime = None
+                raise
             self.commit_topology()
 
         # Call a barrier to ensure initialization visibility for all peers
@@ -706,6 +798,10 @@ class ElasticBuffer:
         store: Optional[dist.Store] = None,
         bootstrap_id: Optional[str] = None,
         store_timeout_secs: int = 300,
+        *,
+        role: Optional[AFDRole] = None,
+        max_attention_ranks: int = 0,
+        max_ffn_ranks: int = 0,
     ) -> int:
         """
         Get a recommended buffer size (in bytes) for the given MoE settings, without constructing the buffer.
@@ -718,6 +814,8 @@ class ElasticBuffer:
             num_topk: the number of top-k experts per token.
             use_fp8_dispatch: whether to use FP8 for dispatch.
             allow_multiple_reduction: whether to allow multiple reductions in combine.
+            max_attention_ranks: reserved attention membership for AFD dispatch inboxes.
+            max_ffn_ranks: reserved FFN membership for AFD replies.
             max_num_scaleout_ranks: the declared maximum world to size for (0 = the group's domain count).
             max_num_scaleup_ranks: likewise (0 = the group's domain size).
             num_group_scaleup_ranks: the group's declared domain size, as the constructor's argument of the same name.
@@ -728,6 +826,13 @@ class ElasticBuffer:
         Returns:
             size: the recommended buffer size in bytes (2 MB-aligned).
         """
+        if role is not None:
+            role = AFDRole(role)
+            if max_attention_ranks and max_ffn_ranks:
+                max_num_scaleout_ranks = max_num_scaleout_ranks or 1
+                max_num_scaleup_ranks = (
+                    max_num_scaleup_ranks or max_attention_ranks + max_ffn_ranks
+                )
         if max_num_scaleout_ranks == 0 or max_num_scaleup_ranks == 0:
             group_domains, group_positions = get_logical_domain_size(
                 group,
@@ -738,6 +843,12 @@ class ElasticBuffer:
             )
             max_num_scaleout_ranks = max_num_scaleout_ranks or group_domains
             max_num_scaleup_ranks = max_num_scaleup_ranks or group_positions
+        if role is not None:
+            if max_num_scaleout_ranks != 1:
+                raise ValueError("AFD sizing requires one NVLink domain")
+            # Without explicit role counts the remaining positions can all be peers.
+            max_attention_ranks = max_attention_ranks or max_num_scaleup_ranks - 1
+            max_ffn_ranks = max_ffn_ranks or max_num_scaleup_ranks - 1
         # NOTES: calculate_elastic_buffer_size already returns 2 MB-aligned values
         return _C.calculate_elastic_buffer_size(
             max_num_scaleout_ranks,
@@ -747,6 +858,9 @@ class ElasticBuffer:
             num_topk,
             use_fp8_dispatch,
             allow_multiple_reduction,
+            None if role is None else getattr(_C.AFDRole, role.name),
+            max_attention_ranks or 0,
+            max_ffn_ranks or 0,
         )
 
     def barrier(
@@ -1028,6 +1142,8 @@ class ElasticBuffer:
         """
         if len(rank_ids) == 0:
             return
+        if self.role is not None:
+            raise ValueError("AFD peer membership is fixed for this buffer")
         if remote_mds is None or peer_infos is None:
             store = value_or(store, self.store)
             if store is None:
@@ -1051,6 +1167,8 @@ class ElasticBuffer:
         Forget peers whose process goes away (staged; dropped at the next `commit_topology`). Commit a topology without
         the peer first. A rank that stays alive but sits a world out is left out of `active_ranks` instead.
         """
+        if self.role is not None and rank_ids:
+            raise ValueError("AFD peer membership is fixed for this buffer")
         self.runtime.disconnect_ranks(list(rank_ids))
 
     def get_connected_ranks(self) -> List[int]:
@@ -1094,6 +1212,8 @@ class ElasticBuffer:
         mode: Optional[str],
         num_active_sms: int,
         active_ranks: Optional[Sequence[int]],
+        attention_ranks: Sequence[int] = (),
+        ffn_ranks: Sequence[int] = (),
     ) -> None:
         num_active_sms = num_active_sms or self.get_topology()[1]
         scaleout_mask, scaleup_mask = (
@@ -1103,13 +1223,20 @@ class ElasticBuffer:
         )
         if mode is None:
             mode = self.mode_of(scaleout_mask)
+        if self.role is not None and mode != "direct":
+            raise ValueError("AFD requires its fixed single-domain membership")
         # The position mask crosses the extension as 64-bit words (a whole NVL72 domain needs more than 64 bits)
         words = [
             (scaleup_mask >> (64 * i)) & ((1 << 64) - 1)
             for i in range(max(1, (scaleup_mask.bit_length() + 63) // 64))
         ]
         self.runtime.stage_topology_masks(
-            1 if mode == "hybrid" else 0, scaleout_mask, words, num_active_sms
+            1 if mode == "hybrid" else 0,
+            scaleout_mask,
+            words,
+            num_active_sms,
+            attention_ranks,
+            ffn_ranks,
         )
 
     def stage_topology(
@@ -1356,11 +1483,7 @@ class ElasticBuffer:
             self.num_experts_per_rank > 0
         ), "Set num_experts_per_rank when constructing an EP buffer"
 
-        # Automatic decide SM count
-        num_topk = topk_idx.shape[1]
-        num_sms = self.get_theoretical_num_sms(num_topk) if num_sms == 0 else num_sms
-        # Fixed grid: `num_sms` becomes the active block count of the topology descriptor
-        num_sms = self._adaptive_active_sms(num_sms)
+        num_sms = self._dispatch_sms(topk_idx.shape[1], num_sms)
 
         # Unpack SF
         x, sf = x if isinstance(x, tuple) else (x, None)
@@ -1385,24 +1508,7 @@ class ElasticBuffer:
         )
         expert_alignment = cast(int, value_or(expert_alignment, 1))
 
-        # Do dispatch
-        (
-            recv_x,
-            recv_sf,
-            recv_topk_idx,
-            recv_topk_weights,
-            cloned_topk_idx,
-            num_recv_tokens,
-            num_expanded_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
-            event,
-        ) = self.runtime.dispatch(
+        result = self.runtime.dispatch(
             x,
             sf,
             topk_idx,
@@ -1424,27 +1530,17 @@ class ElasticBuffer:
             zero_copy_slot,
         )
 
-        # Create handle
-        handle = EPHandle(
-            do_expand,
-            expert_alignment,
-            num_max_tokens_per_rank,
-            num_sms,
-            cloned_topk_idx if do_handle_copy else topk_idx,
-            num_recv_tokens,
-            num_expanded_tokens,
-            num_recv_tokens_per_expert_list,
-            psum_num_recv_tokens_per_scaleup_rank,
-            psum_num_recv_tokens_per_expert,
-            num_unaligned_recv_tokens_per_expert,
-            recv_src_metadata,
-            token_metadata_at_forward,
-            channel_linked_list,
-            recv_count_is_exact=do_cpu_sync,
+        recv_x, recv_sf, recv_topk_idx, recv_topk_weights, handle, event_overlap = (
+            self._unpack_result(
+                result,
+                do_expand,
+                expert_alignment,
+                num_max_tokens_per_rank,
+                num_sms,
+                do_cpu_sync,
+                original_routes=None if do_handle_copy else topk_idx,
+            )
         )
-
-        # Create event
-        event_overlap = EventOverlap(event)
 
         # Deterministic epilogue
         # NOTES: when we change the metadata layout, the epilogue should also be changed
@@ -1456,7 +1552,7 @@ class ElasticBuffer:
                 recv_sf,
                 recv_topk_idx,
                 recv_topk_weights,
-                channel_linked_list,
+                handle.channel_linked_list,
             )
             (
                 event_overlap.register_hook_after_wait(epilogue)
@@ -1471,6 +1567,142 @@ class ElasticBuffer:
 
         # Return
         return recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap
+
+    def dispatch_send(
+        self,
+        x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        topk_idx: torch.Tensor,
+        topk_weights: Optional[torch.Tensor] = None,
+        *,
+        num_max_tokens_per_rank: Optional[int] = None,
+        expert_alignment: Optional[int] = None,
+        do_expand: bool = False,
+    ) -> Tuple[EPHandle, EventOverlap]:
+        """Send attention rows and retain the local handle for combine_recv.
+
+        FP8 send takes prequantized E4M3FN rows and FP32 block-128 scales.
+        Use the same num_max_tokens_per_rank, do_expand and expert_alignment on all endpoints.
+        The caller's CUDA stream waits for communication, and this send waits for FFN receivers
+        to enter dispatch_recv. When switching streams, order the streams
+        explicitly before using data or handles from this call.
+        """
+        x, sf = x if isinstance(x, tuple) else (x, None)
+        bucket, alignment, num_sms = self._afd_dispatch_options(
+            num_max_tokens_per_rank, expert_alignment
+        )
+        result = self.runtime.dispatch_send(
+            x, topk_idx, topk_weights, bucket, alignment, num_sms, sf, do_expand
+        )
+        _, _, _, _, handle, event = self._unpack_result(
+            result, do_expand, alignment, bucket, num_sms, False
+        )
+        return handle, event
+
+    def dispatch_recv(
+        self,
+        *,
+        with_weights: bool = False,
+        do_cpu_sync: bool = True,
+        do_expand: bool = False,
+        num_max_tokens_per_rank: Optional[int] = None,
+        expert_alignment: Optional[int] = None,
+    ) -> Tuple[
+        Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        EPHandle,
+        EventOverlap,
+    ]:
+        """Receive compact rows or expert-major rows with do_expand=True.
+
+        The FP8 payload is a pair of E4M3FN rows and row-major FP32 scales.
+        Expanded receive returns a row per expert selection and an optional
+        weight per row. The handle gives the device expert boundaries.
+        Set with_weights=True to return routing weights; omitted send weights are ones.
+        The default returns None for weights. Compact receive also returns local expert IDs.
+
+        Use the same num_max_tokens_per_rank on all endpoints. It defaults to
+        the configured capacity and is fixed during graph replay. With
+        do_cpu_sync=False, compact storage reserves that bucket per Attention
+        rank. Expanded storage also reserves worst-case expert selections and
+        alignment padding. Use the handle's device counts to identify valid rows.
+        """
+        bucket, alignment, num_sms = self._afd_dispatch_options(
+            num_max_tokens_per_rank, expert_alignment
+        )
+        result = self.runtime.dispatch_recv(
+            bucket, alignment, num_sms, do_cpu_sync, do_expand, with_weights
+        )
+        recv_x, recv_sf, recv_ids, recv_weights, handle, event = self._unpack_result(
+            result, do_expand, alignment, bucket, num_sms, do_cpu_sync
+        )
+        payload = (recv_x, recv_sf) if recv_sf is not None else recv_x
+        return payload, recv_ids, recv_weights, handle, event
+
+    def _dispatch_sms(self, num_topk, num_sms):
+        return self._adaptive_active_sms(
+            num_sms or self.get_theoretical_num_sms(num_topk)
+        )
+
+    def _afd_dispatch_options(self, bucket, alignment):
+        check_torch_deterministic()
+        bucket = value_or(bucket, self.num_max_tokens_per_rank)
+        alignment = value_or(alignment, 1)
+        return bucket, alignment, self._dispatch_sms(self._dispatch_topk, 0)
+
+    def _unpack_result(
+        self,
+        result,
+        do_expand,
+        alignment,
+        bucket,
+        num_sms,
+        do_cpu_sync,
+        original_routes=None,
+    ):
+        # The native dispatch methods return four payload fields followed by the handle fields and event.
+        (
+            recv_x,
+            recv_sf,
+            recv_topk_idx,
+            recv_topk_weights,
+            cloned_routes,
+            num_recv_tokens,
+            num_expanded_tokens,
+            num_recv_tokens_per_expert_list,
+            psum_num_recv_tokens_per_scaleup_rank,
+            psum_num_recv_tokens_per_expert,
+            num_unaligned_recv_tokens_per_expert,
+            recv_src_metadata,
+            token_metadata_at_forward,
+            channel_linked_list,
+            event,
+        ) = result
+        handle = EPHandle(
+            do_expand,
+            alignment,
+            bucket,
+            num_sms,
+            cloned_routes if original_routes is None else original_routes,
+            num_recv_tokens,
+            num_expanded_tokens,
+            num_recv_tokens_per_expert_list,
+            psum_num_recv_tokens_per_scaleup_rank,
+            psum_num_recv_tokens_per_expert,
+            num_unaligned_recv_tokens_per_expert,
+            recv_src_metadata,
+            token_metadata_at_forward,
+            channel_linked_list,
+            recv_count_is_exact=do_cpu_sync,
+        )
+        return (
+            recv_x,
+            recv_sf,
+            recv_topk_idx,
+            recv_topk_weights,
+            handle,
+            EventOverlap(event),
+        )
 
     @staticmethod
     def _unpack_bias(
@@ -1552,3 +1784,52 @@ class ElasticBuffer:
             handle.do_expand,
         )
         return combined_x, combined_topk_weights, EventOverlap(event)
+
+    def combine_send(
+        self,
+        x: torch.Tensor,
+        handle: EPHandle,
+        topk_weights: Optional[torch.Tensor] = None,
+    ) -> EventOverlap:
+        """Return preweighted BF16 replies using the dispatch handle's layout.
+
+        The caller's CUDA stream waits for
+        communication, and this send waits for attention ranks to enter
+        combine_recv. Order the expert outputs on the caller's stream before
+        calling combine_send.
+        """
+        if topk_weights is not None:
+            raise ValueError(
+                "Apply routing weights to the BF16 replies before combine_send"
+            )
+        check_torch_deterministic()
+        _, _, event = self.runtime.combine_send(
+            x,
+            handle.recv_src_metadata,
+            handle.psum_num_recv_tokens_per_scaleup_rank,
+            handle.recv_count_is_exact,
+            handle.num_max_tokens_per_rank,
+            handle.num_sms,
+            handle.do_expand,
+            handle.num_expanded_tokens,
+        )
+        return EventOverlap(event)
+
+    def combine_recv(
+        self,
+        handle: EPHandle,
+        *,
+        bias: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
+        """Collect FFN replies in source-token order using the dispatch handle."""
+        check_torch_deterministic()
+        bias_0, bias_1 = self._unpack_bias(bias)
+        combined_x, weights, event = self.runtime.combine_recv(
+            handle.topk_idx,
+            bias_0,
+            bias_1,
+            handle.num_max_tokens_per_rank,
+            handle.num_sms,
+            handle.do_expand,
+        )
+        return combined_x, weights, EventOverlap(event)

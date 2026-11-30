@@ -46,6 +46,7 @@ public:
         int num_hidden_bytes, num_sf_packs;
         int num_experts_per_rank, num_topk, expert_alignment;
         int64_t num_timeout_cycles;
+        int direction;
 
         // Parameters
         void* x; sf_pack_t* sf; topk_idx_t* topk_idx; float* topk_weights;
@@ -78,7 +79,7 @@ public:
 using namespace nixl_ep_v2::elastic::adaptive;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )",
             args.do_cpu_sync, args.zero_copy,
@@ -87,7 +88,7 @@ static void __instantiate_kernel() {{
             args.num_max_scaleout_ranks, args.num_max_scaleup_ranks,
             args.num_hidden_bytes, args.num_sf_packs,
             args.num_experts_per_rank, args.num_topk, args.expert_alignment,
-            args.num_timeout_cycles);
+            args.num_timeout_cycles, args.direction);
     }
 
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -183,7 +184,7 @@ static void launch_dispatch(void* x, void* sf,
                             int* zc_count_matrix, const int& zc_count_row_stride, const int& zc_count_matrix_rows,
                             const int& zc_slot_idx,
                             const bool& dynamic_take,
-                            const at::cuda::CUDAStream& stream) {
+                            const at::cuda::CUDAStream& stream, int direction = kFused) {
     EP_HOST_ASSERT(num_max_scaleout_ranks <= kNumMaxScaleoutRanksCap and num_max_scaleup_ranks <= kNumMaxScaleupRanksCap);
     EP_HOST_ASSERT(1 <= num_channels_per_sm and num_channels_per_sm <= kNumMaxChannelsPerSM);
 
@@ -211,6 +212,7 @@ static void launch_dispatch(void* x, void* sf,
         .num_hidden_bytes = num_hidden_bytes, .num_sf_packs = num_sf_packs,
         .num_experts_per_rank = num_experts_per_rank, .num_topk = num_topk, .expert_alignment = expert_alignment,
         .num_timeout_cycles = num_timeout_cycles,
+        .direction = direction,
         .x = x, .sf = static_cast<sf_pack_t*>(sf), .topk_idx = topk_idx, .topk_weights = topk_weights,
         .copied_topk_idx = copied_topk_idx,
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
@@ -242,7 +244,7 @@ class DispatchCopyEpilogueRuntime final : public jit::LaunchRuntime<DispatchCopy
 public:
     struct Args {
         // Templated arguments
-        bool do_expand, do_zero_padding, zero_copy;
+        bool do_expand, do_zero_padding, zero_copy, afd;
         int num_channels_per_sm;
         int num_warps;
         int num_hidden_bytes, num_sf_packs;
@@ -258,6 +260,7 @@ public:
         int* channel_linked_list;
         int* num_unaligned_recv_tokens_per_expert;
         int num_recv_tokens, num_max_scaleup_ranks;
+        int compact_capacity, expanded_capacity;
         int recv_sf_token_stride, recv_sf_hidden_stride;
         const topology::EPTopology* topology;
         int num_max_tokens_per_rank;
@@ -272,13 +275,13 @@ public:
 using namespace nixl_ep_v2::elastic::adaptive;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )",
                            args.do_expand, args.do_zero_padding, args.zero_copy,
                            args.launch_args.grid_dim.first, args.num_channels_per_sm, args.num_warps,
                            args.num_hidden_bytes, args.num_sf_packs,
-                           args.num_experts_per_rank, args.num_topk, args.expert_alignment);
+                           args.num_experts_per_rank, args.num_topk, args.expert_alignment, args.afd);
     }
 
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -293,7 +296,8 @@ static void __instantiate_kernel() {{
                                                  args.num_recv_tokens, args.num_max_scaleup_ranks,
                                                  args.recv_sf_token_stride, args.recv_sf_hidden_stride,
                                                  args.topology,
-                                                 args.num_max_tokens_per_rank));
+                                                 args.num_max_tokens_per_rank,
+                                                 args.compact_capacity, args.expanded_capacity));
     }
 };
 
@@ -306,6 +310,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           int* channel_linked_list,
                                           int* num_unaligned_recv_tokens_per_expert,
                                           const int& num_recv_tokens, const int& num_max_scaleup_ranks, const int& num_max_tokens_per_rank,
+                                          const int& compact_capacity, const int& expanded_capacity,
                                           const int& num_hidden_bytes,
                                           const int& num_sf_packs, const int& recv_sf_token_stride, const int& recv_sf_hidden_stride,
                                           const int& num_experts_per_rank, const int& num_topk, const int& expert_alignment,
@@ -313,7 +318,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const int& num_sms, const int& num_smem_bytes,
                                           const int& num_channels_per_sm,
                                           const bool& do_expand, const bool& do_zero_padding, const bool& zero_copy,
-                                          const at::cuda::CUDAStream& stream) {
+                                          const at::cuda::CUDAStream& stream, const bool afd = false) {
     // Maximize shared memory utilization
     // A margin below the opt-in maximum: a layout that filled it to the byte faulted on the last warp's mbarrier
     constexpr int kNumSmemReserveBytes = 1024;
@@ -323,7 +328,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
 
     // Generate, build and launch
     const DispatchCopyEpilogueRuntime::Args args = {
-        .do_expand = do_expand, .do_zero_padding = do_zero_padding, .zero_copy = zero_copy,
+        .do_expand = do_expand, .do_zero_padding = do_zero_padding, .zero_copy = zero_copy, .afd = afd,
         .num_channels_per_sm = num_channels_per_sm, .num_warps = num_warps,
         .num_hidden_bytes = num_hidden_bytes, .num_sf_packs = num_sf_packs,
         .num_experts_per_rank = num_experts_per_rank, .num_topk = num_topk, .expert_alignment = expert_alignment,
@@ -336,6 +341,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
         .channel_linked_list = channel_linked_list,
         .num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert,
         .num_recv_tokens = num_recv_tokens, .num_max_scaleup_ranks = num_max_scaleup_ranks,
+        .compact_capacity = compact_capacity, .expanded_capacity = expanded_capacity,
         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,

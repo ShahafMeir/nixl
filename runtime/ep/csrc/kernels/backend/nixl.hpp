@@ -56,6 +56,7 @@ public:
     int num_scaleup_ranks_per_domain;   // `max_num_scaleup_ranks`: rank ids `[d * n, (d + 1) * n)` form NVLink domain d
     int device_id;
     int num_channels;
+    const bool role_sized;
 
     // The region: `[workspace][buffer]`, `num_region_bytes` long (the allocation may be a little larger)
     void* region_base = nullptr;
@@ -63,7 +64,7 @@ public:
 
     NIXLEPContext(const std::string& agent_name, const int& rank_id, const int& num_rank_ids,
                   const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels,
-                  int num_max_tokens_per_rank);
+                  int num_max_tokens_per_rank, bool role_sized = false);
     ~NIXLEPContext();
 
     // Release the views, deregister and free the region (idempotent)
@@ -80,6 +81,10 @@ public:
 
     // Forget peers and stage new views; their metadata is invalidated at the next commit
     void disconnect_ranks(const std::vector<int>& rank_ids);
+
+    uint64_t registered_bytes(int rid) const {
+        return rid == rank_id ? static_cast<uint64_t>(num_region_bytes) : peers.at(rid).num_region_bytes;
+    }
 
     bool is_connected(const int& rank_id) const;
     std::vector<int> get_connected_ranks() const;

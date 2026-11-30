@@ -25,6 +25,16 @@ the communication buffer.
 - **Elastic membership:** Connect, disconnect, or temporarily deactivate ranks.
 - **CUDA graph reuse:** Change the active topology between graph replays.
 
+## Attention–FFN exchange
+
+For direct AFD, create an `ElasticBuffer` collectively across one NVLink domain.
+Set each rank's `role` to `ep.AFDRole.ATTENTION` or `ep.AFDRole.FFN` and agree
+on hidden size, top-k, experts per FFN rank, and token capacity. Attention ranks
+call `dispatch_send` with tokens and routes, then `combine_recv` with the returned
+handle. FFN ranks call `dispatch_recv`, compute the expert outputs, and return
+preweighted BF16 replies with `combine_send`. For each dispatch, all endpoints
+use the same `num_max_tokens_per_rank` bucket, up to the configured capacity.
+
 ## Buffer initialization
 
 Create an `ElasticBuffer` from an initialized PyTorch process group:

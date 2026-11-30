@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include <nixl_ep_v2/common/comm.cuh>
+#include <nixl_ep_v2/impls/adaptive/afd.cuh>
 #include <nixl_ep_v2/common/layout.cuh>
 #include <nixl_ep_v2/common/math.cuh>
 #include <nixl_ep_v2/common/nixl_transport.cuh>
@@ -32,6 +32,38 @@
 
 namespace nixl_ep_v2::elastic::adaptive {
 
+template <int kNumHiddenBytes, int kNumTopk>
+__device__ __forceinline__ void reduce_local_combine_row(
+    nv_bfloat16* x, void* shared_row, int lane_idx, int stored_topk_slot_idx, unsigned reduce_valid_mask) {
+    using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
+    constexpr int kHiddenVec = kNumHiddenBytes / sizeof(combine_vec_t);
+
+    // Sort valid top-k indices to front
+    int topk_slot_idx[kNumTopk];
+    compute_topk_slots(
+        topk_slot_idx, reduce_valid_mask,
+        [=](const int& idx) {
+            return ptx::exchange(stored_topk_slot_idx, idx);
+        }
+    );
+
+    // Reduce into shared memory
+    constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+    combine_reduce<kHiddenVec, kUnrollFactor, 1>(
+        lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(shared_row),
+        /* Get source base */ [=](const int& slot_idx) {
+            return math::advance_ptr<combine_vec_t>(
+                x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
+        },
+        /* Wait buffer release */ [=]() {
+            ptx::tma_store_wait();
+            __syncwarp();
+        }
+    );
+    ptx::tma_store_fence();
+    __syncwarp();
+}
+
 // DeepSeek's hybrid combine on a fixed grid; rank decomposition and active block count come from the topology descriptor (`EPTopology`)
 // Elastic on the NIXL transport: masked positions have no linked list and get no tails, masked domains are not sent to (see `topology.cuh`)
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
@@ -40,7 +72,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
           int kNumMaxScaleoutRanks, int kNumMaxScaleupRanks,
           int kHidden,
           int kNumExpertsPerRank, int kNumTopk,
-          int64_t kNumTimeoutCycles,
+          int64_t kNumTimeoutCycles, int kDirection = kFused,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -69,7 +101,7 @@ adaptive_combine_impl(nv_bfloat16* x,
     const auto sm_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
     // Topology: uniform per block, read once
-    const auto topo = topology::load(topology_ptr);
+    auto topo = topology::load<kDirection != kFused>(topology_ptr);
 
     // Surplus blocks of the fixed grid release their SM at once
     if (sm_idx >= topo.num_active_sms)
@@ -84,6 +116,8 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
     EP_DEVICE_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks and num_scaleup_ranks <= kNumMaxScaleupRanks);
     EP_DEVICE_ASSERT(topo.is_participant() and "A rank outside the live world must not launch");
+    if constexpr (kDirection != kFused)
+        topo.scaleup_mask = kDirection == kRecv ? topo.afd->ffn_mask : topo.afd->attention_mask;
 
     // Dense rank ids of our peers
     const auto scaleup_peer_id = [=](const int& k) { return topology::rank_id(scaleout_rank_idx, k, kNumMaxScaleupRanks); };
@@ -91,9 +125,10 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // Layout decisions (compile-time in the hybrid kernel)
     const bool use_scaleout_rank_layout = kAllowMultipleReduction and num_scaleout_ranks <= kNumTopk;
-    const bool use_scaleup_rank_layout = kAllowMultipleReduction and num_scaleup_ranks <= kNumTopk;
+    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    const bool use_scaleup_rank_layout = kAllowMultipleReduction and reply_ranks <= kNumTopk;
     const int num_tokens_in_scaleout_layout = use_scaleout_rank_layout ? num_scaleout_ranks : kNumTopk;
-    const int num_tokens_in_scaleup_layout = use_scaleup_rank_layout ? num_scaleup_ranks : kNumTopk;
+    const int num_tokens_in_scaleup_layout = use_scaleup_rank_layout ? reply_ranks : kNumTopk;
 
     const auto warp_idx = ptx::get_warp_idx();
     const auto lane_idx = ptx::get_lane_idx();
@@ -109,7 +144,7 @@ adaptive_combine_impl(nv_bfloat16* x,
     EP_PROFILE_STAMP(workspace_layout, 14);  // combine main: entry
 
     // We should assign the real number of received tokens if without CPU sync
-    if (num_reduced_tokens < 0)
+    if (kDirection != kRecv && num_reduced_tokens < 0)
         num_reduced_tokens = __ldg(psum_num_recv_tokens_per_scaleup_rank + kNumMaxScaleupRanks);
 
     // Token layouts
@@ -146,12 +181,13 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Global parallel barriers for scale-out subteam and scale-up subteam
     // NOTES: the hybrid roles need a grid sync first, as there are channel scale-up tail cleaning before;
     // the direct path has no such cleaning and starts like DeepSeek's direct kernel (no start sync)
-    const bool is_direct = topo.mode == topology::kModeDirect;
+    const bool is_direct = kDirection != kFused || topo.mode == topology::kModeDirect;
     // Direct mode: per-peer ready/arrived signalling instead of the two full-team barriers (`comm::kPeerReadyWord`): SM 0 publishes
     // our READY now, every remote row write below sits behind its writer's acquire of the destination's READY, and the grid's
     // last block exchanges the ARRIVED words at the end
     if (is_direct) {
-        comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
+        if constexpr (kDirection != kSend)
+            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
     } else {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridCombineTag0, kNumMaxScaleupRanks, false, true, true>(
             transport, workspace_layout, topo, sm_idx, thread_idx);
@@ -170,7 +206,7 @@ adaptive_combine_impl(nv_bfloat16* x,
     // buffer. No forwarding stage, no linked list. A source rank is global
     // (`src_global_token_idx / num_max_tokens_per_rank`); its NVLink peer is its position `rank % num_scaleup_ranks`.
     EP_DEVICE_ASSERT(not is_direct or topo.num_live_scaleout_ranks() == 1);
-    if (is_direct) {
+    if (is_direct && kDirection != kRecv) {
         // Rotate the warp index by the rank so that peers spread their writes (as DeepSeek's direct kernel does)
         const auto rotated_warp_idx = (warp_idx + scaleup_rank_idx) % kNumWarps;
         const auto global_warp_idx = comm::cross_sm_warp_idx(sm_idx, rotated_warp_idx, topo.num_active_sms);
@@ -181,6 +217,14 @@ adaptive_combine_impl(nv_bfloat16* x,
 
         // The source rank's address of one of our symmetric pointers (direct mode: every peer reachable with stores)
         const auto peer_ptr = [&](void* ptr, const int& src_rank_idx) {
+            if constexpr (kDirection == kSend)
+                EP_DEVICE_ASSERT(src_rank_idx >= 0 && src_rank_idx / num_scaleup_ranks == scaleout_rank_idx &&
+                                 topology::is_scaleup_live<kNumMaxScaleupRanks>(topo, src_rank_idx % num_scaleup_ranks));
+            if constexpr (kDirection == kSend) {
+                const int pos = src_rank_idx % num_scaleup_ranks;
+                const auto offset = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(buffer);
+                return afd_inbox_record(transport, topo, scaleup_peer_id(pos), offset);
+            }
             const auto dst_ptr = transport.get_p2p_ptr(ptr, scaleup_peer_id(src_rank_idx % num_scaleup_ranks));
             EP_DEVICE_ASSERT(dst_ptr != nullptr and "Direct mode needs every live peer reachable with stores");
             return dst_ptr;
@@ -220,6 +264,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         const auto acquire_ready = [&](const int& pos) {
             comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(acquired_ready, workspace_layout, topo, pos);
         };
+        const int reply_rank_idx = kDirection == kSend ? topo.afd->role_index[scaleup_rank_idx] : scaleup_rank_idx;
         for (int chunk = global_warp_idx; chunk < num_sequence; chunk = next_chunk()) {
             const int mapped_chunk = take_chunks ?
                 ((chunk % num_regions + scaleup_rank_idx) % num_regions) * chunks_per_region + chunk / num_regions : chunk;
@@ -241,7 +286,7 @@ adaptive_combine_impl(nv_bfloat16* x,
 
                 // Destination row in the source rank's receive rows, addressed over NVLink
                 auto master_token_buffer = scaleup_buffer
-                    .get_rank_buffer(use_scaleup_rank_layout ? scaleup_rank_idx : src_topk_idx)
+                    .get_rank_buffer(use_scaleup_rank_layout ? reply_rank_idx : src_topk_idx)
                     .get_token_buffer(src_token_idx);
                 master_token_buffer.set_base_ptr(peer_ptr(master_token_buffer.get_base_ptr(), src_rank_idx));
 
@@ -285,31 +330,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                     }
                     __syncwarp();
                 } else if constexpr (kAllowMultipleReduction) {
-                    // Do local reduction
-                    // Sort valid top-k indices to front
-                    int topk_slot_idx[kNumTopk];
-                    compute_topk_slots(
-                        topk_slot_idx, reduce_valid_mask,
-                        [=](const int& idx) {
-                            return ptx::exchange(stored_topk_slot_idx, idx);
-                        }
-                    );
-
-                    // Reduce into shared memory
-                    constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-                    combine_reduce<kHiddenVec, kUnrollFactor, 1>(
-                        lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-                        /* Get source base */ [=](const int& slot_idx) {
-                            return math::advance_ptr<combine_vec_t>(
-                                x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-                        },
-                        /* Wait buffer release */ [=]() {
-                            ptx::tma_store_wait();
-                            __syncwarp();
-                        }
-                    );
-                    ptx::tma_store_fence();
-                    __syncwarp();
+                    reduce_local_combine_row<kNumHiddenBytes, kNumTopk>(
+                        x, tma_buffer.get_base_ptr(), lane_idx, stored_topk_slot_idx, reduce_valid_mask);
 
                     // Issue TMA stores
                     acquire_ready(dst_pos);
@@ -355,7 +377,9 @@ adaptive_combine_impl(nv_bfloat16* x,
                 __syncwarp();
             }
         }
+    }
 
+    if (is_direct) {
         // End sequence: the block's flush and grid arrival; the last block's first warp zeroes the take counter, exchanges the
         // ARRIVED words and triggers the reduce epilogue
         const bool is_last = comm::active_grid_arrive<kNumThreads, kEndBarrierIndex>(workspace_layout.get_active_grid_barrier_ptr(), topo.num_active_sms);
@@ -363,7 +387,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             // Every block has arrived (every take is behind it): the row-chunk take counter back to zero for the next launch
             if (lane_idx == 0)
                 *workspace_layout.get_take_counter_ptr(1) = 0u;
-            comm::peer_arrived_exchange_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(transport, workspace_layout, topo, lane_idx);
+            finish_direct_exchange<kDirection, kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(transport, workspace_layout, topo, lane_idx);
             // Trigger the reduce epilogue only now: every peer's row has arrived, so no epilogue block parks on an SM while the
             // peers are still writing (the hybrid combine keeps its implicit trigger at kernel exit)
             cudaTriggerProgrammaticLaunchCompletion();
@@ -567,31 +591,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                     }
                     __syncwarp();
                 } else if constexpr (kAllowMultipleReduction) {
-                    // Do local reduction
-                    // Sort valid top-k indices to front
-                    int topk_slot_idx[kNumTopk];
-                    compute_topk_slots(
-                        topk_slot_idx, reduce_valid_mask,
-                        [=](const int& idx) {
-                            return ptx::exchange(stored_topk_slot_idx, idx);
-                        }
-                    );
-
-                    // Reduce into shared memory
-                    constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-                    combine_reduce<kHiddenVec, kUnrollFactor, 1>(
-                        lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-                        /* Get source base */ [=](const int& slot_idx) {
-                            return math::advance_ptr<combine_vec_t>(
-                                x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-                        },
-                        /* Wait buffer release */ [=]() {
-                            ptx::tma_store_wait();
-                            __syncwarp();
-                        }
-                    );
-                    ptx::tma_store_fence();
-                    __syncwarp();
+                    reduce_local_combine_row<kNumHiddenBytes, kNumTopk>(
+                        x, tma_buffer.get_base_ptr(), lane_idx, stored_topk_slot_idx, reduce_valid_mask);
                 } else {
                     // No local reduction, send all data (expanded send)
                     #pragma unroll

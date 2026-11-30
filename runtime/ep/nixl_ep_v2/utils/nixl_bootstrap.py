@@ -45,6 +45,7 @@ class NixlBootstrap:
         namespace: str,
         num_scaleup_ranks=None,
         timeout_seconds=300,
+        afd_config=None,
     ):
         if (
             type(world) is not int
@@ -72,13 +73,16 @@ class NixlBootstrap:
             record = inspect_topology_device()
         except Exception as error:
             record = {"error": f"{type(error).__name__}: {error}"}
-        configurations = self._all_gather(
-            "topology", (world, num_scaleup_ranks, record)
-        )
+        topology = (world, num_scaleup_ranks, record, afd_config)
+        configurations = self._all_gather("topology", topology)
         if any(config[:2] != (world, num_scaleup_ranks) for config in configurations):
             raise ValueError(
                 "Constructor cohort disagrees on world or num_scaleup_ranks"
             )
+        afd_configs = tuple(config[3] for config in configurations)
+        if any((config is None) != (afd_config is None) for config in afd_configs):
+            raise ValueError("Constructor cohort must agree on whether it uses AFD")
+        self.afd_configs = afd_configs
         self.topology_records = tuple(config[2] for config in configurations)
         self.num_scaleout_ranks, self.num_scaleup_ranks = validate_topology_records(
             self.topology_records, num_scaleup_ranks

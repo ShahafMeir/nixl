@@ -3,19 +3,34 @@
 """Replay a fixed ordinary-copy AFD decode graph with changing contents and routes."""
 
 import argparse
-import os
 import statistics
+from unittest import TestCase
 
 import torch
 import torch.distributed as dist
-from test_afd_plugin import ALIGNMENT, HIDDEN, inputs
 
 from nixl.runtime import ep  # type: ignore[attr-defined]
 from nixl.runtime.ep.utils.envs import init_dist
 
 CAPACITY = 4
+HIDDEN = 7168
+ALIGNMENT = 4
 EXPERTS_PER_FFN = 2
 TOP_K = 3
+
+
+def inputs(n, fp8):
+    token = torch.arange(n, dtype=torch.float32)[:, None]
+    group = torch.arange(HIDDEN // 128)[None, :] % 3
+    data = (1 + token + group).repeat_interleave(128, dim=1)
+    scale = (1 + token + group).float() if fp8 else None
+    data = data.to(torch.float8_e4m3fn if fp8 else torch.bfloat16)
+    # Alternate the expert that receives the singleton selection on the second FFN.
+    ids = torch.cat((token * 0, token * 0 + 1, 2 + token % 2), 1).to(ep.topk_idx_t)
+    weights = (
+        torch.tensor([0.25, 0.5, 0.125], dtype=torch.float32).expand(n, 3).contiguous()
+    )
+    return data, scale, ids, weights
 
 
 def run_case(buf, rank, fp8, expand, bucket):
@@ -40,14 +55,13 @@ def run_case(buf, rank, fp8, expand, bucket):
         payload, local_ids, w, handle, _ = buf.dispatch_recv(
             with_weights=True, do_cpu_sync=False, **options
         )
-        compact_capacity = bucket if expand else CAPACITY
-        row_capacity = compact_capacity
+        row_capacity = bucket
         if expand:
             max_rows = bucket * min(TOP_K, EXPERTS_PER_FFN)
             max_rows += (alignment - 1) * EXPERTS_PER_FFN
             row_capacity = (max_rows + alignment - 1) // alignment * alignment
-        assert handle.num_recv_tokens == compact_capacity
-        assert handle.recv_src_metadata.shape == (compact_capacity, TOP_K + 2)
+        assert handle.num_recv_tokens == bucket
+        assert handle.recv_src_metadata.shape == (bucket, TOP_K + 2)
         assert w.shape == ((row_capacity,) if expand else (row_capacity, TOP_K))
         if fp8:
             data, sf = payload
@@ -164,73 +178,19 @@ def run(rank):
     dist.destroy_process_group()
 
 
-def check_bucket_rejected(buf, bucket, options):
-    try:
-        buf.dispatch_recv(do_cpu_sync=False, num_max_tokens_per_rank=bucket, **options)
-        torch.cuda.synchronize()
-    except RuntimeError as error:
-        if not any(
-            message in str(error).lower()
-            for message in (
-                "launch failure",
-                "illegal instruction",
-                "device-side assert",
-            )
-        ):
-            raise
-        print("AFD rejected the undersized FFN receive bucket", flush=True)
-    else:
-        raise AssertionError("Expanded AFD receive accepted rows beyond the bucket")
-
-
-def run_over_bucket(rank, finished):
-    _, _, group = init_dist(rank, 2)
-    source = rank == 0
-    buf = ep.ElasticBuffer(
-        group=group,
-        role=ep.AFDRole.ATTENTION if source else ep.AFDRole.FFN,
-        num_max_tokens_per_rank=CAPACITY,
-        hidden=HIDDEN,
-        num_topk=1,
-        num_experts_per_rank=1,
-        explicitly_destroy=True,
-    )
-    x = torch.ones((2, HIDDEN))
-    routes = torch.zeros((2, 1), dtype=ep.topk_idx_t)
-    opts = {"do_expand": True, "expert_alignment": 1}
-    if source:
-        handle, _ = buf.dispatch_send(x, routes, num_max_tokens_per_rank=2, **opts)
-        buf.combine_recv(handle)
-    else:
-        rows, _, _, handle, _ = buf.dispatch_recv(
-            do_cpu_sync=False, num_max_tokens_per_rank=2, **opts
-        )
-        buf.combine_send(rows, handle)
-    torch.cuda.synchronize()
-    dist.barrier(group=group)
-
-    if source:
-        buf.dispatch_send(x, routes, num_max_tokens_per_rank=2, **opts)
-        torch.cuda.synchronize()
-    else:
-        check_bucket_rejected(buf, 1, opts)
-    finished.wait()
-    # A CUDA trap poisons the context. Leave both child processes without collective teardown.
-    os._exit(0)
-
-
-def run_sender_bucket(rank, finished):
+def run_shared_bucket(rank, check_overflow):
     _, _, group = init_dist(rank, 3)
     source = rank != 1
     count = 3 if rank == 2 else 1
+    bucket = 3
     routes = torch.zeros((count, 1), dtype=ep.topk_idx_t)
     if rank == 2:
         routes[-1] = -1
     x = (torch.arange(count, dtype=torch.bfloat16) + 4 * rank + 1)[:, None]
     x = x.expand(-1, HIDDEN).contiguous()
-    opts = {"do_expand": True, "expert_alignment": 1}
+    options = {"do_expand": True, "expert_alignment": 1}
 
-    for fp8 in (False,) if finished is not None else (False, True):
+    for fp8 in (False, True):
         buf = ep.ElasticBuffer(
             group=group,
             role=ep.AFDRole.ATTENTION if source else ep.AFDRole.FFN,
@@ -250,49 +210,49 @@ def run_sender_bucket(rank, finished):
             else x
         )
 
+        if check_overflow and rank == 2:
+            with TestCase().assertRaisesRegex(
+                RuntimeError, "num_tokens <= num_max_tokens_per_rank"
+            ):
+                buf.dispatch_send(
+                    payload, routes, num_max_tokens_per_rank=bucket - 1, **options
+                )
+
         def forward():
             if source:
                 handle, _ = buf.dispatch_send(
-                    payload, routes, num_max_tokens_per_rank=CAPACITY, **opts
+                    payload, routes, num_max_tokens_per_rank=bucket, **options
                 )
                 return buf.combine_recv(handle)[0]
             rows, _, _, handle, _ = buf.dispatch_recv(
-                do_cpu_sync=False, num_max_tokens_per_rank=2, **opts
+                do_cpu_sync=False, num_max_tokens_per_rank=bucket, **options
             )
-            assert handle.num_recv_tokens == 4
-            assert handle.recv_src_metadata.shape == (4, 3)
+            assert handle.num_recv_tokens == 2 * bucket
+            assert handle.recv_src_metadata.shape == (2 * bucket, 3)
             if fp8:
                 rows, scales = rows
-                assert scales.shape == (4, HIDDEN // 128)
+                assert scales.shape == (2 * bucket, HIDDEN // 128)
                 rows = rows.float() * scales.repeat_interleave(128, dim=1)
-            assert rows.shape == (4, HIDDEN)
+            assert rows.shape == (2 * bucket, HIDDEN)
             buf.combine_send(rows.to(torch.bfloat16), handle)
-            return handle.psum_num_recv_tokens_per_scaleup_rank[:3]
+            return (
+                handle.psum_num_recv_tokens_per_scaleup_rank[:3],
+                handle.recv_src_metadata[:3, 0],
+            )
 
-        def check(result):
+        def check(result, source_tokens):
             if source:
                 expected = torch.where(routes >= 0, x, 0)
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
             else:
-                assert result.tolist() == [1, 1, 3]
+                counts, token_ids = result
+                assert counts.tolist() == [1, 1, 3]
+                expected_ids = [0] + [2 * bucket + token for token in source_tokens]
+                assert sorted(token_ids.tolist()) == expected_ids
 
-        # The declared bucket is four, and rank 2 has three input rows, of which only two are routed.
-        check(forward())
+        check(forward(), (0, 1))
         torch.cuda.synchronize()
         dist.barrier(group=group)
-        if finished is not None:
-            if source:
-                routes.zero_()
-                buf.dispatch_send(
-                    payload, routes, num_max_tokens_per_rank=CAPACITY, **opts
-                )
-                torch.cuda.synchronize()
-            else:
-                # Counts 1 + 3 fill the four-row allocation exactly, but sender 2 exceeds its limit.
-                check_bucket_rejected(buf, 2, opts)
-            finished.wait()
-            os._exit(0)
-
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             result = forward()
@@ -301,14 +261,14 @@ def run_sender_bucket(rank, finished):
             routes[0] = -1
         dist.barrier(group=group)
         graph.replay()
-        check(result)
+        check(result, (1, 2))
         dist.barrier(group=group)
         # Reset before destroying the buffer whose allocations the graph references.
         graph.reset()
         buf.destroy()
         if rank == 0:
             print(
-                f"AFD sender bucket with masked routes passed eager and graph: {fp8=}",
+                f"AFD shared bucket with masked routes passed eager and graph: {fp8=}",
                 flush=True,
             )
     dist.destroy_process_group()
@@ -318,11 +278,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-overflow", action="store_true")
     args = parser.parse_args()
-    if args.check_overflow:
-        finished = torch.multiprocessing.get_context("spawn").Barrier(2, timeout=120)
-        torch.multiprocessing.spawn(run_over_bucket, args=(finished,), nprocs=2)
-        finished = torch.multiprocessing.get_context("spawn").Barrier(3, timeout=120)
-        torch.multiprocessing.spawn(run_sender_bucket, args=(finished,), nprocs=3)
-    else:
+    if not args.check_overflow:
         torch.multiprocessing.spawn(run, nprocs=3)
-        torch.multiprocessing.spawn(run_sender_bucket, args=(None,), nprocs=3)
+    torch.multiprocessing.spawn(
+        run_shared_bucket, args=(args.check_overflow,), nprocs=3
+    )

@@ -211,8 +211,6 @@ def run(local_rank, layout, fp8):
                     do_expand=True,
                     expert_alignment=ALIGNMENT,
                     do_cpu_sync=do_cpu_sync,
-                    # Exact receives can still choose a local bucket below the send size.
-                    num_max_tokens_per_rank=1 if do_cpu_sync else CAPACITY,
                 )
                 replies, metrics = prepare_replies(
                     ffn.index(rank),

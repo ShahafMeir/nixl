@@ -32,8 +32,8 @@ Set each rank's `role` to `ep.AFDRole.ATTENTION` or `ep.AFDRole.FFN` and agree
 on hidden size, top-k, experts per FFN rank, and token capacity. Attention ranks
 call `dispatch_send` with tokens and routes, then `combine_recv` with the returned
 handle. FFN ranks call `dispatch_recv`, compute the expert outputs, and return
-preweighted BF16 replies with `combine_send`. For expanded receives, the receive
-bucket must cover the rows routed to this FFN by each attention rank.
+preweighted BF16 replies with `combine_send`. For each dispatch, all endpoints
+use the same `num_max_tokens_per_rank` bucket, up to the configured capacity.
 
 ## Buffer initialization
 

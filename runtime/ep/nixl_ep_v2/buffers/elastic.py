@@ -84,8 +84,7 @@ class EPHandle:
     Attributes:
         do_expand: whether the expanding (one-token-per-expert-slot) layout is used.
         expert_alignment: align the number of tokens received by each local expert to this variable.
-        num_max_tokens_per_rank: the call's token bucket. Regular EP requires the same bucket on every rank.
-            AFD uses the shared configured capacity for the transport layout.
+        num_max_tokens_per_rank: the call's token bucket. All ranks in a dispatch use the same bucket.
         num_sms: the SM count used during dispatch (reused in combine).
         topk_idx: cloned top-k expert indices from dispatch, `[num_tokens, num_topk]`. Receive-only FFN handles
             use `recv_src_metadata` for combine and carry `None` here.
@@ -107,7 +106,7 @@ class EPHandle:
         token_metadata_at_forward: per-channel forwarded token metadata (allocated in both modes, written in hybrid mode).
         channel_linked_list: per-channel per-scaleup-peer linked list (allocated in both modes, written in hybrid mode).
         num_recv_tokens: the total number of received tokens when `recv_count_is_exact`. Otherwise,
-            the allocated compact row capacity, which follows the receive bucket for expanded AFD receives.
+            the allocated compact row capacity, which follows the dispatch bucket.
         recv_count_is_exact: whether `num_recv_tokens` is the real count (the dispatch had a CPU sync).
         num_recv_tokens_device: 0-d `torch.int` device view of the real count, valid without a CPU sync and in graphs.
     """
@@ -1634,7 +1633,7 @@ class ElasticBuffer:
         """Send attention rows and retain the local handle for combine_recv.
 
         FP8 send takes prequantized E4M3FN rows and FP32 block-128 scales.
-        Use the same do_expand and expert_alignment on all endpoints of an exchange.
+        Use the same num_max_tokens_per_rank, do_expand and expert_alignment on all endpoints.
         The caller's CUDA stream waits for communication, and this send waits for FFN receivers
         to enter dispatch_recv. When switching streams, order the streams
         explicitly before using data or handles from this call.
@@ -1674,13 +1673,11 @@ class ElasticBuffer:
         Set with_weights=True to return routing weights; omitted send weights are ones.
         The default returns None for weights. Compact receive also returns local expert IDs.
 
-        With do_cpu_sync=False, compact storage reserves the configured
-        capacity times the number of attention ranks. Expanded storage uses
-        num_max_tokens_per_rank as the per-attention-rank receive bucket,
-        defaulting to the configured capacity, and reserves worst-case
-        expert selections and alignment padding. The bucket must cover the rows
-        each Attention rank routes to this FFN. The bucket is fixed during graph
-        replay. Use the handle's device counts to identify valid rows.
+        Use the same num_max_tokens_per_rank on all endpoints. It defaults to
+        the configured capacity and is fixed during graph replay. With
+        do_cpu_sync=False, compact storage reserves that bucket per Attention
+        rank. Expanded storage also reserves worst-case expert selections and
+        alignment padding. Use the handle's device counts to identify valid rows.
         """
         bucket, alignment, num_sms = self._afd_dispatch_options(
             num_max_tokens_per_rank, expert_alignment

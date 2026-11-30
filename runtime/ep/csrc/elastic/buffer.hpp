@@ -976,8 +976,6 @@ private:
                            "AFD expert alignment must be positive and compact dispatch requires alignment 1");
             EP_HOST_ASSERT((not is_send or sf.has_value() == use_fp8_dispatch) and "AFD dispatch scales must match the configured wire");
         }
-        // AFD endpoints may choose different call buckets. Writes and source-token IDs use the shared capacity.
-        const int wire_token_capacity = afd ? this->num_max_tokens_per_rank : num_max_tokens_per_rank;
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
 
@@ -1025,7 +1023,7 @@ private:
         const int max_num_ranks = max_num_scaleout_ranks * max_num_scaleup_ranks;
         const int num_max_channels = topology::get_num_launch_sms() * kNumMaxChannelsPerSM;
         if (afd) {
-            const int64_t max_compact_rows = static_cast<int64_t>(wire_token_capacity) * afd->num_attention_ranks;
+            const int64_t max_compact_rows = static_cast<int64_t>(num_max_tokens_per_rank) * afd->num_attention_ranks;
             const int64_t max_expanded_rows = max_compact_rows * std::min(this->num_topk, num_local_experts) +
                 static_cast<int64_t>(expert_alignment - 1) * (num_local_experts + 1);
             EP_HOST_ASSERT(max_expanded_rows <= std::numeric_limits<int>::max() and "AFD receive counters exceed int32");
@@ -1191,13 +1189,13 @@ private:
         int64_t num_dispatch_send_bytes = 0, num_combine_send_bytes = 0;
         if (not afd) {
             const auto [num_shared_bytes, dispatch_bytes, combine_bytes] = get_buffer_arena(
-                wire_token_capacity, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
+                num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_dispatch_send_bytes = dispatch_bytes;
             num_combine_send_bytes = combine_bytes;
             EP_HOST_ASSERT(num_shared_bytes + num_dispatch_send_bytes + num_combine_send_bytes <= num_buffer_bytes and
                            "The buffer is smaller than its carving: size it with `calculate_buffer_size`");
             const auto [num_wire_recv_bytes, num_wire_send_bytes] = get_dispatch_buffer_size(
-                           wire_token_capacity, num_hidden_bytes, num_sf_packs, num_topk,
+                           num_max_tokens_per_rank, num_hidden_bytes, num_sf_packs, num_topk,
                            max_num_scaleout_ranks, max_num_scaleup_ranks);
             EP_HOST_ASSERT(num_wire_recv_bytes <= num_buffer_bytes - num_dispatch_send_bytes - num_combine_send_bytes and
                            num_wire_send_bytes <= num_dispatch_send_bytes);
@@ -1234,8 +1232,6 @@ private:
 
         // Do dispatch into the buffers (with SM limitation)
         EP_HOST_ASSERT(num_sms <= jit::device_runtime->get_num_sms());
-        const int num_tokens_or_recv_bucket =
-            is_recv and do_expand and not do_cpu_sync ? num_max_tokens_per_rank : num_tokens;
         launch_dispatch(get_data_ptr(x), sf_ptr,
                         get_data_ptr<topk_idx_t>(topk_idx), topk_weights_ptr,
                         copied_topk_idx_ptr,
@@ -1244,7 +1240,7 @@ private:
                         psum_num_recv_tokens_per_expert.data_ptr<int>(),
                         num_unaligned_recv_tokens_per_expert_ptr,
                         token_metadata_at_forward_ptr,
-                        num_tokens_or_recv_bucket, wire_token_capacity,
+                        num_tokens, num_max_tokens_per_rank,
                         num_hidden_bytes,
                         num_sf_packs, sf_token_stride, sf_hidden_stride,
                         num_experts_per_rank, num_topk, expert_alignment,
@@ -1331,8 +1327,7 @@ private:
                     throw EPExceptionWithLineInfo("Dispatch CPU wait", get_buffer_info());
             }
         } else if (is_recv and do_expand) {
-            // Expanded direct AFD sizes the local output for the round's receive bucket.
-            // The registered inbox and source-token encoding still use the constructor's wire capacity.
+            // Expanded AFD outputs reserve worst-case expert selections and alignment padding.
             const int64_t compact_rows = static_cast<int64_t>(num_max_tokens_per_rank) * afd->num_attention_ranks;
             const int64_t expert_rows = compact_rows * std::min(num_topk, num_local_experts);
             const int64_t padding = static_cast<int64_t>(expert_alignment - 1) * num_local_experts;
@@ -1342,7 +1337,7 @@ private:
             num_recv_tokens = static_cast<int>(compact_rows);
             num_expanded_tokens = static_cast<int>(expanded_rows);
         } else {
-            num_recv_tokens = wire_token_capacity * (is_recv ? afd->num_attention_ranks : max_num_ranks);
+            num_recv_tokens = num_max_tokens_per_rank * (is_recv ? afd->num_attention_ranks : max_num_ranks);
             num_expanded_tokens = num_recv_tokens * std::min(num_topk, num_local_experts);
             num_expanded_tokens += (expert_alignment - 1) * num_local_experts;
             num_expanded_tokens = math::align(num_expanded_tokens, expert_alignment);
@@ -1437,7 +1432,7 @@ private:
                                       recv_src_metadata.data_ptr<int>(),
                                       channel_linked_list_ptr,
                                       num_unaligned_recv_tokens_per_expert_ptr,
-                                      do_cpu_sync ? num_recv_tokens : -1, max_num_scaleup_ranks, wire_token_capacity,
+                                      do_cpu_sync ? num_recv_tokens : -1, max_num_scaleup_ranks, num_max_tokens_per_rank,
                                       num_recv_tokens, num_expanded_tokens,
                                       num_hidden_bytes,
                                       num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
@@ -1501,7 +1496,6 @@ private:
         if (afd) {
             EP_HOST_ASSERT(0 < num_max_tokens_per_rank and num_max_tokens_per_rank <= this->num_max_tokens_per_rank);
         }
-        const int wire_token_capacity = afd ? this->num_max_tokens_per_rank : num_max_tokens_per_rank;
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
 
@@ -1541,7 +1535,7 @@ private:
             EP_HOST_ASSERT(src_metadata->scalar_type() == torch::kInt);
             EP_HOST_ASSERT(not is_send or (src_metadata->get_device() == x->get_device() and
                            psum_num_recv_tokens_per_scaleup_rank->get_device() == x->get_device() and
-                           num_metadata_rows <= afd->num_attention_ranks * wire_token_capacity));
+                           num_metadata_rows <= afd->num_attention_ranks * num_max_tokens_per_rank));
             num_reduced_tokens = num_metadata_rows;
         }
 
@@ -1579,7 +1573,7 @@ private:
         int64_t num_combine_send_bytes = 0;
         if (not afd) {
             const auto [num_shared_bytes, num_dispatch_send_bytes, combine_bytes] = get_buffer_arena(
-                wire_token_capacity, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
+                num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_combine_send_bytes = combine_bytes;
             EP_HOST_ASSERT(num_shared_bytes + num_dispatch_send_bytes + num_combine_send_bytes <= num_buffer_bytes and
                            "The buffer is smaller than its carving: size it with `calculate_buffer_size`");
@@ -1616,7 +1610,7 @@ private:
             get_data_ptr<int>(channel_linked_list),
             buffer, math::advance_ptr(buffer, num_buffer_bytes - num_combine_send_bytes), workspace,
             get_topology_ptr(),
-            recv_count_is_exact or is_recv ? num_reduced_tokens : -1, wire_token_capacity,
+            recv_count_is_exact or is_recv ? num_reduced_tokens : -1, num_max_tokens_per_rank,
             hidden, num_experts_per_rank, num_topk,
             num_gpu_timeout_cycles,
             max_num_scaleout_ranks, max_num_scaleup_ranks,
@@ -1651,7 +1645,7 @@ private:
                                        combined_topk_weights_ptr,
                                        combined_topk_idx->data_ptr<topk_idx_t>(),
                                        token_result_imm_completions.data_ptr<uint8_t>(),
-                                       num_combined_tokens, wire_token_capacity,
+                                       num_combined_tokens, num_max_tokens_per_rank,
                                        hidden,
                                        num_experts_per_rank, num_topk,
                                        num_gpu_timeout_cycles,

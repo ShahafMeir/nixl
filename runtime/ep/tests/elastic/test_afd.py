@@ -66,7 +66,7 @@ def check_worker(
     weights,
     weighted,
     *,
-    bounded=False,
+    bounded_bucket=None,
 ):
     ordinal = ffn.index(me)
     rows, indices, coeffs = [], [], []
@@ -80,7 +80,9 @@ def check_worker(
 
     x, ids, w = map(torch.cat, (rows, indices, coeffs))
     allocated = len(received)
-    assert allocated == (len(attention) * BUCKET if bounded else len(x))
+    assert allocated == (
+        len(attention) * bounded_bucket if bounded_bucket is not None else len(x)
+    )
     assert len(local_ids) == allocated and (
         weights is None or len(weights) == allocated
     )
@@ -214,10 +216,7 @@ def run(me, layout, weighted):
     streams = [torch.cuda.current_stream(), torch.cuda.Stream()]
     directional_result = None
     for r in range(7):
-        # Both orderings of the local bucket bounds, including a full-capacity source
-        # with a one-token FFN bucket. The peer's bound is unknown at launch.
-        send_bucket = 4 if r == 1 else BUCKET
-        recv_bucket = 1 if r == 6 else 4 if r == 4 else BUCKET
+        bucket = 4 if r in (1, 4) else BUCKET
         bounded = r in (3, 4, 6)
         stream = streams[r % 2]
         stream.wait_stream(streams[(r - 1) % 2])
@@ -240,11 +239,11 @@ def run(me, layout, weighted):
                     x,
                     ids,
                     weights if weighted and r != 5 else None,
-                    num_max_tokens_per_rank=send_bucket,
+                    num_max_tokens_per_rank=bucket,
                 )
                 if r == 4 and rank == attention[-1]:
                     time.sleep(0.1)
-                assert handle.num_max_tokens_per_rank == send_bucket
+                assert handle.num_max_tokens_per_rank == bucket
                 result, _, _ = buf.combine_recv(handle)
                 if r == 1 and layout == "FAFA":
                     directional_result = result
@@ -265,9 +264,9 @@ def run(me, layout, weighted):
                 received, ids, weights, handle, _ = buf.dispatch_recv(
                     with_weights=weighted or r == 5,
                     do_cpu_sync=not bounded,
-                    num_max_tokens_per_rank=recv_bucket,
+                    num_max_tokens_per_rank=bucket,
                 )
-                assert handle.num_max_tokens_per_rank == recv_bucket
+                assert handle.num_max_tokens_per_rank == bucket
                 assert handle.recv_count_is_exact == (not bounded)
                 if bounded:
                     assert not handle.num_recv_tokens_per_expert_list
@@ -280,7 +279,7 @@ def run(me, layout, weighted):
                     ids,
                     weights,
                     weighted or r == 5,
-                    bounded=bounded,
+                    bounded_bucket=bucket if bounded else None,
                 )
                 if r == 5 and rank == ffn[0]:
                     time.sleep(0.1)

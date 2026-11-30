@@ -69,7 +69,7 @@ adaptive_dispatch_impl(
     int* psum_num_recv_tokens_per_expert,
     int* num_unaligned_recv_tokens_per_expert,
     int* token_metadata_at_forward,
-    const int num_tokens_or_recv_bucket,
+    const int num_tokens,
     const int sf_token_stride, const int sf_hidden_stride,
     void* buffer, void* send_buffer,
     void* workspace, void* mapped_host_workspace,
@@ -87,9 +87,6 @@ adaptive_dispatch_impl(
     EP_STATIC_ASSERT(kNumMaxScaleoutRanks <= kNumNotifyThreads, "kNumMaxScaleoutRanks must be less than kNumNotifyThreads");
     EP_STATIC_ASSERT(kNumScaleoutWarps == kNumChannelsPerSM and kNumForwardWarps == kNumChannelsPerSM, "The channel indices assume one scale-out and one forward warp per channel");
     EP_STATIC_ASSERT(kNumLaunchSMs % 2 == 0, "The adaptive grid is launched in clusters of two");
-
-    // AFD receive has no local tokens. Its launch passes the bucket here, or zero when the sender limit is disabled.
-    const int num_tokens = kDirection == kRecv ? 0 : num_tokens_or_recv_bucket;
 
     // Topology: uniform per block, read once
     auto topo = topology::load<kDirection != kFused>(topology_ptr);
@@ -851,11 +848,6 @@ adaptive_dispatch_impl(
                     const auto idx = i * 32 + lane_idx;
                     const auto mem_idx = idx - is_exclusive;
                     const auto value = (0 <= mem_idx and mem_idx < n) ? count[mem_idx] : 0;
-                    if constexpr (kDirection == kRecv and not kDoCPUSync) {
-                        // The inclusive scan computes receive offsets from the per-sender row counts.
-                        EP_DEVICE_ASSERT(is_exclusive or num_tokens_or_recv_bucket == 0 or
-                                         value <= num_tokens_or_recv_bucket);
-                    }
                     const auto sum = psum + ptx::warp_inclusive_sum(value, lane_idx);
 
                     // Store into global memory

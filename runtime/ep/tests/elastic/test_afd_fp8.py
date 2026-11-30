@@ -138,6 +138,7 @@ def run(local_rank):
         ep.ElasticBuffer(**(options | {"hidden": HIDDEN + 16}))
 
     buf = ep.ElasticBuffer(**options)
+    bucket = 3
     for round_idx, do_cpu_sync in enumerate((True, False)):
         if rank in ATTENTION:
             rows, scales, ids, weights = inputs(rank, round_idx)
@@ -147,17 +148,19 @@ def run(local_rank):
                 for invalid_scales in (scales[:, :-1], scales.bfloat16()):
                     with TestCase().assertRaises(RuntimeError):
                         buf.dispatch_send((rows, invalid_scales), ids, weights)
-            handle, _ = buf.dispatch_send((rows, scales), ids, weights)
+            handle, _ = buf.dispatch_send(
+                (rows, scales), ids, weights, num_max_tokens_per_rank=bucket
+            )
             combined, _, _ = buf.combine_recv(handle)
             torch.testing.assert_close(
                 combined, reference(rows, scales, ids, weights), rtol=0, atol=0
             )
         else:
             (rows, scales), ids, weights, handle, _ = buf.dispatch_recv(
-                with_weights=True, do_cpu_sync=do_cpu_sync, num_max_tokens_per_rank=1
+                with_weights=True, do_cpu_sync=do_cpu_sync, num_max_tokens_per_rank=bucket
             )
             count = int(handle.num_recv_tokens_device.item())
-            assert len(rows) == (count if do_cpu_sync else len(ATTENTION) * CAPACITY)
+            assert len(rows) == (count if do_cpu_sync else len(ATTENTION) * bucket)
             buf.combine_send(
                 worker_reply(rank, round_idx, rows, scales, ids, weights, count), handle
             )

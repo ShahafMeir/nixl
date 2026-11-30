@@ -562,7 +562,8 @@ class ElasticBuffer:
             value_or(scaleup_rank_idx, self.rank_idx % num_group_scaleup_ranks),
         )
 
-        afd_setup = None
+        attention: list[int] = []
+        ffn: list[int] = []
         if self.role is not None:
             ranks: dict[AFDRole, list[int]] = {role: [] for role in AFDRole}
             for rank, config in enumerate(configs):
@@ -571,14 +572,6 @@ class ElasticBuffer:
                 ranks[config.role].append(domain * max_num_scaleup_ranks + position)
             attention = sorted(ranks[AFDRole.ATTENTION])
             ffn = sorted(ranks[AFDRole.FFN])
-            afd_setup = (
-                attention,
-                ffn,
-                hidden,
-                num_topk,
-                num_max_tokens_per_rank,
-                use_fp8_dispatch,
-            )
             attention_count, ffn_count = len(attention), len(ffn)
             max_attention_ranks = max_attention_ranks or attention_count
             max_ffn_ranks = max_ffn_ranks or ffn_count
@@ -746,7 +739,7 @@ class ElasticBuffer:
             num_topk,
             num_max_tokens_per_rank,
             use_fp8_dispatch,
-            afd_setup,
+            None if self.role is None else getattr(_C.AFDRole, self.role.name),
         )
 
         if num_zero_copy_slots > 0:
@@ -790,9 +783,7 @@ class ElasticBuffer:
                         [infos[rid][0] for rid in peers],
                         [infos[rid][1] for rid in peers],
                     )
-                self.stage_topology(
-                    num_active_sms=self.num_launch_sms, active_ranks=sorted(infos)
-                )
+                self._stage(None, self.num_launch_sms, sorted(infos), attention, ffn)
             except BaseException:
                 if self.role is not None:
                     self.runtime.destroy()
@@ -1274,6 +1265,8 @@ class ElasticBuffer:
         mode: Optional[str],
         num_active_sms: int,
         active_ranks: Optional[Sequence[int]],
+        attention_ranks: Sequence[int] = (),
+        ffn_ranks: Sequence[int] = (),
     ) -> None:
         num_active_sms = num_active_sms or self.get_topology()[1]
         scaleout_mask, scaleup_mask = (
@@ -1291,7 +1284,12 @@ class ElasticBuffer:
             for i in range(max(1, (scaleup_mask.bit_length() + 63) // 64))
         ]
         self.runtime.stage_topology_masks(
-            1 if mode == "hybrid" else 0, scaleout_mask, words, num_active_sms
+            1 if mode == "hybrid" else 0,
+            scaleout_mask,
+            words,
+            num_active_sms,
+            attention_ranks,
+            ffn_ranks,
         )
 
     def stage_topology(

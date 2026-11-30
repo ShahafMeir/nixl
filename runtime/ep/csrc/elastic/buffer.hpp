@@ -51,7 +51,7 @@ class ElasticBuffer {
     // Memory layout: [[Workspace, including atomic token ready counters] GPU buffer [zero-copy arena]]
     int64_t num_buffer_bytes;
     void* buffer;
-    bool role_sized;
+    const std::optional<AFDRole> afd_role;
 
     // Destructor settings
     bool explicitly_destroy;
@@ -110,24 +110,20 @@ class ElasticBuffer {
 
     static constexpr int kFP8ScaleBlock = 128;
 
-    struct AFDConfig {
-        int hidden, num_topk, token_capacity, num_attention_ranks;
-        bool fp8_dispatch;
-        AFDRole role;
+    struct AFDState {
+        int num_attention_ranks;
         topology::ScaleupMask live_mask;
         torch::Tensor topology_tensor;
     };
-    using AFDSetup = std::tuple<std::vector<int>, std::vector<int>, int, int, int, bool>;
-    std::optional<AFDSetup> pending_afd;
-    std::optional<AFDConfig> afd;
+    std::optional<AFDState> afd;
 
     void require_regular_ep() const {
-        EP_HOST_ASSERT(not role_sized and not afd and "An AFD buffer uses the directional operations");
+        EP_HOST_ASSERT(not afd_role and "An AFD buffer uses the directional operations");
     }
 
     void require_afd_role(AFDRole role) const {
         EP_HOST_ASSERT(afd and topology_host.afd and "Configure and activate AFD before launching");
-        EP_HOST_ASSERT(afd->role == role and "Wrong AFD role");
+        EP_HOST_ASSERT(afd_role == role and "Wrong AFD role");
     }
 
     // Zero copy: the output arena at the end of the registered region, at the same offsets on every rank
@@ -170,8 +166,9 @@ public:
                   const int& num_experts_per_rank,
                   const int64_t& num_zero_copy_bytes,
                   const int& dynamic_take_mode,
-                  int hidden, int num_topk, int num_max_tokens_per_rank, bool use_fp8_dispatch, std::optional<AFDSetup> afd_setup = std::nullopt):
-        num_buffer_bytes(num_buffer_bytes), role_sized(afd_setup.has_value()),
+                  int hidden, int num_topk, int num_max_tokens_per_rank, bool use_fp8_dispatch,
+                  std::optional<AFDRole> afd_role = std::nullopt):
+        num_buffer_bytes(num_buffer_bytes), afd_role(afd_role),
         explicitly_destroy(explicitly_destroy),
         comm_stream(get_global_comm_stream()),
         allow_multiple_reduction(allow_multiple_reduction),
@@ -210,7 +207,7 @@ public:
         this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
             agent_name_prefix + "_" + std::to_string(rank_id), rank_id, max_num_scaleout_ranks * max_num_scaleup_ranks,
             max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes + num_zero_copy_bytes, num_nixl_channels,
-            this->num_max_tokens_per_rank, role_sized);
+            this->num_max_tokens_per_rank, afd_role.has_value());
         workspace = this->nixl_context->region_base;
 
         // Topology descriptor (`EPTopology`); its `mode` follows the live domains: the Python layer derives it for every world it stages
@@ -245,8 +242,6 @@ public:
         CUDA_RUNTIME_CHECK(cudaMallocHost(&host_workspace, layout::WorkspaceLayout::get_num_bytes(), cudaHostAllocMapped));
         CUDA_RUNTIME_CHECK(cudaHostGetDevicePointer(&mapped_host_workspace, host_workspace, 0));
         std::memset(host_workspace, 0, layout::WorkspaceLayout::get_num_bytes());
-
-        pending_afd = std::move(afd_setup);
 
         // The constructor ends without a barrier: the first `commit_topology` of `connect_group` orders the cohort
     }
@@ -294,19 +289,19 @@ public:
     // with one stream-ordered copy (after the transport's view swap when peers changed). Membership: see `topology.cuh`
 
 private:
-    void initialize_afd(const std::vector<int>& attention_ranks, const std::vector<int>& ffn_ranks,
-                       int hidden, int num_topk, int token_capacity, bool fp8_dispatch) {
-        EP_HOST_ASSERT(not afd and not adaptive_num_channels_per_sm and "AFD membership is configured once before dispatch");
+    void initialize_afd(const topology::ScaleupMask& live_positions,
+                        const std::vector<int>& attention_ranks, const std::vector<int>& ffn_ranks) {
+        EP_HOST_ASSERT(afd_role and not afd and not adaptive_num_channels_per_sm and "AFD membership is configured once before dispatch");
         EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
                        "Configure AFD outside CUDA graph capture");
         EP_HOST_ASSERT(not attention_ranks.empty() and not ffn_ranks.empty() and
-                       attention_ranks.size() + ffn_ranks.size() <= static_cast<size_t>(max_num_scaleup_ranks) and
-                       "AFD needs both roles in one NVLink domain");
+                       attention_ranks.size() + ffn_ranks.size() == static_cast<size_t>(live_positions.popc()) and
+                       "AFD needs both roles covering one NVLink domain");
         EP_HOST_ASSERT(num_experts_per_rank > 0 and num_topk > 0 and num_topk <= 32 and "Invalid AFD expert or top-k count");
         EP_HOST_ASSERT(hidden > 0 and hidden <= jit::device_runtime->get_num_smem_bytes() / sizeof(nv_bfloat16) and
                        hidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0 and "Invalid AFD hidden size for BF16 combine");
-        EP_HOST_ASSERT(token_capacity > 0 and
-                       static_cast<int64_t>(token_capacity) + kNumMaxChannels <=
+        EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and
+                       static_cast<int64_t>(num_max_tokens_per_rank) + kNumMaxChannels <=
                            std::numeric_limits<int>::max() / (max_num_scaleout_ranks * max_num_scaleup_ranks) and
                        "Invalid AFD token capacity");
         EP_HOST_ASSERT(num_zero_copy_bytes == 0 and "AFD supports ordinary-copy buffers");
@@ -318,7 +313,8 @@ private:
                 EP_HOST_ASSERT(rid >= 0 and rid / max_num_scaleup_ranks == scaleout_rank_idx and
                                nixl_context->is_connected(rid) and "AFD ranks must be connected in one NVLink domain");
                 const int pos = rid % max_num_scaleup_ranks;
-                EP_HOST_ASSERT(not live_mask.test(pos) and "Each AFD rank must belong to exactly one role");
+                EP_HOST_ASSERT(live_positions.test(pos) and not live_mask.test(pos) and
+                               "Each live AFD rank must belong to exactly one role");
                 const uint64_t bit = 1ull << (pos % 64);
                 live_mask.words[pos / 64] |= bit;
                 role_mask.words[pos / 64] |= bit;
@@ -326,7 +322,8 @@ private:
         };
         add_role(attention_ranks, device_topology.attention_mask);
         add_role(ffn_ranks, device_topology.ffn_mask);
-        EP_HOST_ASSERT(live_mask.test(scaleup_rank_idx) and "This rank must have an AFD role");
+        const auto role = device_topology.attention_mask.test(scaleup_rank_idx) ? AFDRole::Attention : AFDRole::FFN;
+        EP_HOST_ASSERT(live_mask.test(scaleup_rank_idx) and afd_role == role and "Local AFD role must match bootstrap");
         device_topology.num_ffn_ranks = static_cast<int>(ffn_ranks.size());
         for (int i = 0; i < device_topology.num_ffn_ranks; ++i)
             device_topology.ffn_ranks[i] = ffn_ranks[i] % max_num_scaleup_ranks;
@@ -334,8 +331,8 @@ private:
         device_topology.inbox_offset = workspace_bytes();
         for (const auto role : {AFDRole::Attention, AFDRole::FFN}) {
             const auto& ranks = role == AFDRole::Attention ? attention_ranks : ffn_ranks;
-            const auto extent = calculate_buffer_size(max_num_scaleout_ranks, max_num_scaleup_ranks, token_capacity, hidden,
-                                                      num_topk, fp8_dispatch, allow_multiple_reduction, role,
+            const auto extent = calculate_buffer_size(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank, hidden,
+                                                      num_topk, use_fp8_dispatch, allow_multiple_reduction, role,
                                                       attention_ranks.size(), ffn_ranks.size());
             for (int i = 0; i < static_cast<int>(ranks.size()); ++i) {
                 const int rid = ranks[i];
@@ -347,15 +344,14 @@ private:
         }
         auto descriptor = torch::empty({static_cast<int64_t>(sizeof(device_topology))}, topology_tensor.options());
         CUDA_RUNTIME_CHECK(cudaMemcpy(descriptor.data_ptr(), &device_topology, sizeof(device_topology), cudaMemcpyHostToDevice));
-        const auto role = device_topology.attention_mask.test(scaleup_rank_idx) ? AFDRole::Attention : AFDRole::FFN;
-        afd.emplace(AFDConfig{hidden, num_topk, token_capacity, static_cast<int>(attention_ranks.size()), fp8_dispatch,
-                              role, live_mask, std::move(descriptor)});
+        afd.emplace(AFDState{static_cast<int>(attention_ranks.size()), live_mask, std::move(descriptor)});
     }
 
 public:
     // Python-facing: the position mask as 64-bit words, least significant first (missing words are zero)
     void stage_topology_masks(const int& mode, const uint32_t& scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
-                              const int& num_active_sms) {
+                              const int& num_active_sms, const std::vector<int>& attention_ranks = {},
+                              const std::vector<int>& ffn_ranks = {}) {
         EP_HOST_ASSERT(scaleup_mask_words.size() <= static_cast<size_t>(topology::kNumScaleupMaskWords) and
                        "The position mask exceeds `kNumMaxScaleupRanksCap` bits");
         topology::ScaleupMask scaleup_mask = {};
@@ -371,13 +367,13 @@ public:
                        "Direct mode needs one flat NVLink team (exactly one live NVLink domain)");
         EP_HOST_ASSERT(2 <= num_active_sms and num_active_sms <= topology::get_num_launch_sms() and num_active_sms % 2 == 0);
         // Peer registration extents become available after the cohort connects.
-        if (pending_afd) {
-            std::apply([this](const auto&... args) { initialize_afd(args...); }, *pending_afd);
-            pending_afd.reset();
-        }
-        if (afd) {
+        const bool has_afd_membership = not attention_ranks.empty() or not ffn_ranks.empty();
+        if (has_afd_membership or afd)
             EP_HOST_ASSERT(mode == topology::kModeDirect and scaleout_mask == (1u << scaleout_rank_idx) and
                            "AFD needs one NVLink domain");
+        if (has_afd_membership)
+            initialize_afd(scaleup_mask, attention_ranks, ffn_ranks);
+        if (afd) {
             for (int i = 0; i < topology::kNumScaleupMaskWords; ++i)
                 EP_HOST_ASSERT(scaleup_mask.words[i] == afd->live_mask.words[i] and "AFD membership is fixed");
         }
@@ -870,6 +866,7 @@ public:
              const bool& use_tma_aligned_col_major_sf,
              const bool& zero_copy, const int& zero_copy_slot) const {
         require_regular_ep();
+        check_rdma_token_capacity(num_max_tokens_per_rank);
         auto [recv_x, recv_sf, recv_topk_idx, recv_topk_weights, copied_topk_idx, num_recv_tokens,
               num_expanded_tokens, counts, psum_rank, psum_expert, unaligned_expert,
               recv_src_metadata, token_metadata_at_forward, channel_linked_list, event] = dispatch_internal(
@@ -922,6 +919,7 @@ public:
             const bool& allocate_on_comm_stream,
             const bool& use_expanded_layout) const {
         require_regular_ep();
+        check_rdma_token_capacity(num_max_tokens_per_rank);
         auto [combined_x, combined_topk_weights, event] = combine_internal(
             x, topk_weights, bias_0, bias_1, src_metadata, combined_topk_idx, psum_num_recv_tokens_per_scaleup_rank,
             token_metadata_at_forward, channel_linked_list, recv_count_is_exact, num_max_tokens_per_rank, num_sms,
@@ -973,16 +971,15 @@ private:
         const bool is_send = direction == kSend;
         const bool is_recv = direction == kRecv;
         if (afd) {
-            EP_HOST_ASSERT(0 < num_max_tokens_per_rank and num_max_tokens_per_rank <= afd->token_capacity);
+            EP_HOST_ASSERT(0 < num_max_tokens_per_rank and num_max_tokens_per_rank <= this->num_max_tokens_per_rank);
             EP_HOST_ASSERT((expert_alignment > 0 and (do_expand or expert_alignment == 1)) and
                            "AFD expert alignment must be positive and compact dispatch requires alignment 1");
-            EP_HOST_ASSERT((not is_send or sf.has_value() == afd->fp8_dispatch) and "AFD dispatch scales must match the configured wire");
+            EP_HOST_ASSERT((not is_send or sf.has_value() == use_fp8_dispatch) and "AFD dispatch scales must match the configured wire");
         }
         // AFD endpoints may choose different call buckets. Writes and source-token IDs use the shared capacity.
-        const int wire_token_capacity = afd ? afd->token_capacity : num_max_tokens_per_rank;
+        const int wire_token_capacity = afd ? this->num_max_tokens_per_rank : num_max_tokens_per_rank;
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
-        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         // Zero padding only makes sense with expand mode
         EP_HOST_ASSERT(not do_zero_padding or do_expand);
@@ -1003,10 +1000,10 @@ private:
         // Check data tensor
         // NVFP4 wire: `x` holds two e2m1 codes per byte (`[tokens, hidden / 2]` uint8) and `sf` one e4m3 scale per 16 elements
         // as int32 packs of four (`[tokens, hidden / 64]`); the model hidden sizes the arena and the combine layout
-        const auto [num_tokens, num_cols] = is_recv ? std::make_tuple(0, afd->hidden) : get_shape<2>(*x);
+        const auto [num_tokens, num_cols] = is_recv ? std::make_tuple(0, this->hidden) : get_shape<2>(*x);
         const bool nvfp4 = x and x->scalar_type() == torch::kByte;
         const int hidden = nvfp4 ? 2 * num_cols : num_cols;
-        const auto afd_dtype = afd and afd->fp8_dispatch ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16;
+        const auto afd_dtype = afd and use_fp8_dispatch ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16;
         const int num_hidden_bytes = num_cols * (is_recv ? c10::elementSize(afd_dtype) : x->element_size());
         EP_HOST_ASSERT((not nvfp4 or (sf.has_value() and hidden % 64 == 0)) and "NVFP4 dispatch takes (codes [tokens, hidden / 2] uint8, scales [tokens, hidden / 64] int32 packs) with hidden % 64 == 0");
         EP_HOST_ASSERT(not (nvfp4 and use_tma_aligned_col_major_sf) and "NVFP4 scales are returned row-major only");
@@ -1019,7 +1016,7 @@ private:
             EP_HOST_ASSERT((x->size(1) * x->element_size()) % sizeof(int4) == 0);
             EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
             if (is_send) {
-                EP_HOST_ASSERT(x->scalar_type() == afd_dtype and hidden == afd->hidden and
+                EP_HOST_ASSERT(x->scalar_type() == afd_dtype and hidden == this->hidden and
                                x->get_device() == comm_stream.device_index() and "Invalid AFD dispatch payload");
             }
         }
@@ -1029,13 +1026,13 @@ private:
         const int num_max_channels = topology::get_num_launch_sms() * kNumMaxChannelsPerSM;
         if (afd) {
             const int64_t max_compact_rows = static_cast<int64_t>(wire_token_capacity) * afd->num_attention_ranks;
-            const int64_t max_expanded_rows = max_compact_rows * std::min(afd->num_topk, num_local_experts) +
+            const int64_t max_expanded_rows = max_compact_rows * std::min(this->num_topk, num_local_experts) +
                 static_cast<int64_t>(expert_alignment - 1) * (num_local_experts + 1);
             EP_HOST_ASSERT(max_expanded_rows <= std::numeric_limits<int>::max() and "AFD receive counters exceed int32");
         }
 
         // Check SF stuffs
-        int num_sf_packs = is_recv and afd->fp8_dispatch ? hidden / kFP8ScaleBlock : 0;
+        int num_sf_packs = is_recv and use_fp8_dispatch ? hidden / kFP8ScaleBlock : 0;
         void* sf_ptr = nullptr;
         int sf_token_stride = 0, sf_hidden_stride = 0;
         if (sf.has_value()) {
@@ -1054,12 +1051,12 @@ private:
         }
 
         // Check top-k stuffs
-        const auto [num_routed_tokens, num_topk] = is_recv ? std::make_tuple(0, afd->num_topk) : get_shape<2>(*topk_idx);
+        const auto [num_routed_tokens, num_topk] = is_recv ? std::make_tuple(0, this->num_topk) : get_shape<2>(*topk_idx);
         if (topk_idx) {
             EP_HOST_ASSERT(num_tokens == num_routed_tokens);
             EP_HOST_ASSERT(topk_idx->scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
             EP_HOST_ASSERT(topk_idx->is_cuda() and topk_idx->is_contiguous());
-            EP_HOST_ASSERT(not is_send or (num_topk == afd->num_topk and topk_idx->get_device() == x->get_device()));
+            EP_HOST_ASSERT(not is_send or (num_topk == this->num_topk and topk_idx->get_device() == x->get_device()));
         }
 
         // Weights are optional for training backward
@@ -1502,12 +1499,11 @@ private:
         const bool is_send = direction == kSend;
         const bool is_recv = direction == kRecv;
         if (afd) {
-            EP_HOST_ASSERT(0 < num_max_tokens_per_rank and num_max_tokens_per_rank <= afd->token_capacity);
+            EP_HOST_ASSERT(0 < num_max_tokens_per_rank and num_max_tokens_per_rank <= this->num_max_tokens_per_rank);
         }
-        const int wire_token_capacity = afd ? afd->token_capacity : num_max_tokens_per_rank;
+        const int wire_token_capacity = afd ? this->num_max_tokens_per_rank : num_max_tokens_per_rank;
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
-        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         EP_HOST_ASSERT(topology_host.is_participant() and
                        "This rank is outside the live world of the topology descriptor (see `stage_topology`)");
@@ -1515,21 +1511,21 @@ private:
 
         // Check data
         EP_HOST_ASSERT(num_experts_per_rank > 0 and "Combine needs `num_experts_per_rank` at buffer construction");
-        const auto [num_tokens, hidden] = is_recv ? std::make_tuple(0, afd->hidden) : get_shape<2>(*x);
+        const auto [num_tokens, hidden] = is_recv ? std::make_tuple(0, this->hidden) : get_shape<2>(*x);
         if (x) {
             EP_HOST_ASSERT(x->is_cuda() and x->is_contiguous());
             EP_HOST_ASSERT(x->scalar_type() == torch::kBFloat16);
             EP_HOST_ASSERT((x->size(1) * x->element_size()) % sizeof(int4) == 0);
-            EP_HOST_ASSERT(not is_send or (x->get_device() == comm_stream.device_index() and hidden == afd->hidden));
+            EP_HOST_ASSERT(not is_send or (x->get_device() == comm_stream.device_index() and hidden == this->hidden));
         }
 
         // Attention supplies the original routes. FFN instead supplies the dispatch receive metadata.
-        const auto [num_combined_tokens, num_topk] = is_send ? std::make_tuple(0, afd->num_topk) : get_shape<2>(*combined_topk_idx);
+        const auto [num_combined_tokens, num_topk] = is_send ? std::make_tuple(0, this->num_topk) : get_shape<2>(*combined_topk_idx);
         if (combined_topk_idx) {
             EP_HOST_ASSERT(combined_topk_idx->is_cuda() and combined_topk_idx->is_contiguous());
             EP_HOST_ASSERT(combined_topk_idx->scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
             EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
-            EP_HOST_ASSERT(not is_recv or (num_topk == afd->num_topk and combined_topk_idx->get_device() == comm_stream.device_index()));
+            EP_HOST_ASSERT(not is_recv or (num_topk == this->num_topk and combined_topk_idx->get_device() == comm_stream.device_index()));
         }
 
         int num_reduced_tokens = 0;
@@ -1697,7 +1693,7 @@ static void register_apis(pybind11::module_& m) {
 
     pybind11::class_<ElasticBuffer>(m, "ElasticBuffer")
         .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int, int, int, int, bool>())
-        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int, int, int, int, bool, std::optional<std::tuple<std::vector<int>, std::vector<int>, int, int, int, bool>>>())
+        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int, int, int, int, bool, std::optional<AFDRole>>())
         .def("destroy", &ElasticBuffer::destroy)
         .def("get_comm_stream", &ElasticBuffer::get_comm_stream)
         .def("get_physical_domain_size", &ElasticBuffer::get_physical_domain_size)

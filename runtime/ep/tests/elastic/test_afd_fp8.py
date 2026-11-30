@@ -132,8 +132,6 @@ def run(local_rank):
         "num_max_tokens_per_rank": CAPACITY,
         "explicitly_destroy": True,
     }
-    with TestCase().assertRaisesRegex(ValueError, "wire configuration"):
-        ep.ElasticBuffer(**(options | {"use_fp8_dispatch": rank in ATTENTION}))
     with TestCase().assertRaisesRegex(RuntimeError, "Invalid AFD hidden size"):
         ep.ElasticBuffer(**(options | {"hidden": HIDDEN + 16}))
 
@@ -157,7 +155,9 @@ def run(local_rank):
             )
         else:
             (rows, scales), ids, weights, handle, _ = buf.dispatch_recv(
-                with_weights=True, do_cpu_sync=do_cpu_sync, num_max_tokens_per_rank=bucket
+                with_weights=True,
+                do_cpu_sync=do_cpu_sync,
+                num_max_tokens_per_rank=bucket,
             )
             count = int(handle.num_recv_tokens_device.item())
             assert len(rows) == (count if do_cpu_sync else len(ATTENTION) * bucket)

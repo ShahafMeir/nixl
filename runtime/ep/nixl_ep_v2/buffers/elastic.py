@@ -22,7 +22,7 @@ import functools
 import math
 import os
 import pickle
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple, Union, cast
@@ -53,27 +53,11 @@ class AFDRole(str, Enum):
 
 
 @dataclass(frozen=True)
-class _AFDSettings:
-    compact_wire: bool
-    use_fp8_dispatch: bool
-    hidden: int
-    num_topk: int
-    num_experts_per_rank: int
-    num_max_tokens_per_rank: int
-    allow_multiple_reduction: bool
-    max_num_scaleout_ranks: Optional[int]
-    max_num_scaleup_ranks: Optional[int]
-    max_attention_ranks: Optional[int]
-    max_ffn_ranks: Optional[int]
-
-
-@dataclass(frozen=True)
 class _AFDEndpoint:
     role: AFDRole
     num_bytes: Optional[int]
     domain: Optional[int]
     position: Optional[int]
-    settings: _AFDSettings
 
 
 class EPHandle:
@@ -504,28 +488,8 @@ class ElasticBuffer:
         )
         afd_config = None
         if self.role is not None:
-            compact_wire = (
-                not num_zero_copy_slots
-                and not deterministic
-                and connect_group
-                and not zc_use_fp8_dispatch
-                and not zc_use_nvfp4_dispatch
-            )
-            settings = _AFDSettings(
-                compact_wire,
-                use_fp8_dispatch,
-                hidden,
-                num_topk,
-                num_experts_per_rank,
-                num_max_tokens_per_rank,
-                allow_multiple_reduction,
-                max_num_scaleout_ranks,
-                max_num_scaleup_ranks,
-                max_attention_ranks,
-                max_ffn_ranks,
-            )
             afd_config = _AFDEndpoint(
-                self.role, num_bytes, scaleout_rank_idx, scaleup_rank_idx, settings
+                self.role, num_bytes, scaleout_rank_idx, scaleup_rank_idx
             )
         self._nixl_bootstrap = NixlBootstrap(
             bootstrap_store,
@@ -574,27 +538,11 @@ class ElasticBuffer:
             attention_count, ffn_count = len(attention), len(ffn)
             max_attention_ranks = max_attention_ranks or attention_count
             max_ffn_ranks = max_ffn_ranks or ffn_count
-            # Compare the layout peers will use after resolving cohort-derived bounds.
-            layouts = {
-                replace(
-                    config.settings,
-                    max_num_scaleout_ranks=config.settings.max_num_scaleout_ranks
-                    or num_group_scaleout_ranks,
-                    max_num_scaleup_ranks=config.settings.max_num_scaleup_ranks
-                    or num_group_scaleup_ranks,
-                    max_attention_ranks=config.settings.max_attention_ranks
-                    or attention_count,
-                    max_ffn_ranks=config.settings.max_ffn_ranks or ffn_count,
-                )
-                for config in configs
-            }
-            if len(layouts) != 1:
-                raise ValueError(
-                    "AFD peers must agree on wire configuration and layout"
-                )
             if (
                 num_group_scaleout_ranks != 1
-                or not compact_wire
+                or not connect_group
+                or deterministic
+                or num_zero_copy_slots > 0
                 or min(hidden, num_topk, num_experts_per_rank, num_max_tokens_per_rank)
                 <= 0
             ):

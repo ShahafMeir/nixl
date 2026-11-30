@@ -595,6 +595,10 @@ class ElasticBuffer:
             num_experts_per_rank,
             num_zero_copy_bytes,
             dynamic_take_mode,
+            hidden,
+            num_topk,
+            num_max_tokens_per_rank,
+            use_fp8_dispatch,
         )
 
         if num_zero_copy_slots > 0:

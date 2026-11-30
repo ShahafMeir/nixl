@@ -85,6 +85,8 @@ class ElasticBuffer {
     // Fixed expert slots per rank: the live expert count is the live rank count times this, so a rank's slots
     // (and the expert-indexed handle tensors) keep their size across topology changes
     int num_experts_per_rank = 0;
+    const int hidden, num_topk, num_max_tokens_per_rank;
+    const bool use_fp8_dispatch;
     // Adaptive kernels: device-side topology descriptor (+ host mirror) and the fixed channel count per SM
     torch::Tensor topology_tensor;
     torch::Tensor completion_usage_tensor;
@@ -124,7 +126,8 @@ public:
                   const int& num_nixl_channels, const std::string& agent_name_prefix,
                   const int& num_experts_per_rank,
                   const int64_t& num_zero_copy_bytes,
-                  const int& dynamic_take_mode):
+                  const int& dynamic_take_mode,
+                  int hidden, int num_topk, int num_max_tokens_per_rank, bool use_fp8_dispatch):
         num_buffer_bytes(num_buffer_bytes),
         explicitly_destroy(explicitly_destroy),
         comm_stream(get_global_comm_stream()),
@@ -132,7 +135,9 @@ public:
         prefer_overlap_with_compute(prefer_overlap_with_compute),
         dynamic_take_mode(dynamic_take_mode),
         max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks), scaleout_rank_idx(scaleout_rank_idx), scaleup_rank_idx(scaleup_rank_idx),
-        num_experts_per_rank(num_experts_per_rank), num_zero_copy_bytes(num_zero_copy_bytes) {
+        num_experts_per_rank(num_experts_per_rank),
+        hidden(hidden), num_topk(num_topk), num_max_tokens_per_rank(num_max_tokens_per_rank),
+        use_fp8_dispatch(use_fp8_dispatch), num_zero_copy_bytes(num_zero_copy_bytes) {
         // Check buffer bytes alignment (2 MB)
         EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAlignmentBytes == 0);
         EP_HOST_ASSERT(0 <= dynamic_take_mode and dynamic_take_mode <= 2 and "dynamic_take_mode: 0 off, 1 on, 2 automatic");
@@ -1345,7 +1350,7 @@ static void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<ElasticBuffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int>())
+        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int, int, int, int, bool>())
         .def("destroy", &ElasticBuffer::destroy)
         .def("get_comm_stream", &ElasticBuffer::get_comm_stream)
         .def("get_physical_domain_size", &ElasticBuffer::get_physical_domain_size)

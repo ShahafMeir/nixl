@@ -85,6 +85,8 @@ class ElasticBuffer {
     // Fixed expert slots per rank: the live expert count is the live rank count times this, so a rank's slots
     // (and the expert-indexed handle tensors) keep their size across topology changes
     int num_experts_per_rank = 0;
+    const int hidden, num_topk, num_max_tokens_per_rank;
+    const bool use_fp8_dispatch;
     // Adaptive kernels: device-side topology descriptor (+ host mirror) and the fixed channel count per SM
     torch::Tensor topology_tensor;
     torch::Tensor completion_usage_tensor;
@@ -110,6 +112,13 @@ class ElasticBuffer {
     } zc;
     int64_t num_zero_copy_bytes = 0;
 
+    void check_rdma_token_capacity(const int call_capacity) const {
+        // A graph captured in direct mode can replay with multiple live domains.
+        EP_HOST_ASSERT((max_num_scaleout_ranks == 1 or num_max_tokens_per_rank <= 0 or
+                        call_capacity <= num_max_tokens_per_rank) and
+                       "The call's num_max_tokens_per_rank exceeds the configured RDMA token capacity");
+    }
+
 public:
     // The 2 MB unit of the workspace, the GPU buffer and the size functions (`get_elastic_buffer_alignment`)
     static constexpr int64_t kNumAlignmentBytes = 2097152;
@@ -124,7 +133,8 @@ public:
                   const int& num_nixl_channels, const std::string& agent_name_prefix,
                   const int& num_experts_per_rank,
                   const int64_t& num_zero_copy_bytes,
-                  const int& dynamic_take_mode):
+                  const int& dynamic_take_mode,
+                  int hidden, int num_topk, int num_max_tokens_per_rank, bool use_fp8_dispatch):
         num_buffer_bytes(num_buffer_bytes),
         explicitly_destroy(explicitly_destroy),
         comm_stream(get_global_comm_stream()),
@@ -132,7 +142,9 @@ public:
         prefer_overlap_with_compute(prefer_overlap_with_compute),
         dynamic_take_mode(dynamic_take_mode),
         max_num_scaleout_ranks(max_num_scaleout_ranks), max_num_scaleup_ranks(max_num_scaleup_ranks), scaleout_rank_idx(scaleout_rank_idx), scaleup_rank_idx(scaleup_rank_idx),
-        num_experts_per_rank(num_experts_per_rank), num_zero_copy_bytes(num_zero_copy_bytes) {
+        num_experts_per_rank(num_experts_per_rank),
+        hidden(hidden), num_topk(num_topk), num_max_tokens_per_rank(num_max_tokens_per_rank),
+        use_fp8_dispatch(use_fp8_dispatch), num_zero_copy_bytes(num_zero_copy_bytes) {
         // Check buffer bytes alignment (2 MB)
         EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAlignmentBytes == 0);
         EP_HOST_ASSERT(0 <= dynamic_take_mode and dynamic_take_mode <= 2 and "dynamic_take_mode: 0 off, 1 on, 2 automatic");
@@ -162,7 +174,8 @@ public:
         const int rank_id = topology::rank_id(scaleout_rank_idx, scaleup_rank_idx, max_num_scaleup_ranks);
         this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
             agent_name_prefix + "_" + std::to_string(rank_id), rank_id, max_num_scaleout_ranks * max_num_scaleup_ranks,
-            max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes + num_zero_copy_bytes, num_nixl_channels);
+            max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes + num_zero_copy_bytes, num_nixl_channels,
+            this->num_max_tokens_per_rank);
         workspace = this->nixl_context->region_base;
 
         // Topology descriptor (`EPTopology`); its `mode` follows the live domains: the Python layer derives it for every world it stages
@@ -716,6 +729,7 @@ public:
              const bool& zero_copy, const int& zero_copy_slot) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
+        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         // Zero padding only makes sense with expand mode
         EP_HOST_ASSERT(not do_zero_padding or do_expand);
@@ -1181,6 +1195,7 @@ public:
             const bool& use_expanded_layout) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
+        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         EP_HOST_ASSERT(topology_host.is_participant() and
                        "This rank is outside the live world of the topology descriptor (see `stage_topology`)");
@@ -1345,7 +1360,7 @@ static void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<ElasticBuffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int>())
+        .def(pybind11::init<int64_t, bool, bool, int, int, bool, int, int, int, int, int, std::string, int, int64_t, int, int, int, int, bool>())
         .def("destroy", &ElasticBuffer::destroy)
         .def("get_comm_stream", &ElasticBuffer::get_comm_stream)
         .def("get_physical_domain_size", &ElasticBuffer::get_physical_domain_size)

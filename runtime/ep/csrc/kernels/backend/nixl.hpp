@@ -62,7 +62,8 @@ public:
     int64_t num_region_bytes = 0;
 
     NIXLEPContext(const std::string& agent_name, const int& rank_id, const int& num_rank_ids,
-                  const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels);
+                  const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels,
+                  int num_max_tokens_per_rank);
     ~NIXLEPContext();
 
     // Release the views, deregister and free the region (idempotent)

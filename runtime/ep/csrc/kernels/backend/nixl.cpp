@@ -72,13 +72,25 @@ struct NIXLAgentState {
 static const std::string kHelloPrefix = "nixl_ep_v2_hello:";
 
 NIXLEPContext::NIXLEPContext(const std::string& agent_name, const int& rank_id, const int& num_rank_ids,
-                             const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels):
+                             const int& num_scaleup_ranks_per_domain, const int64_t& num_region_bytes, const int& num_channels,
+                             int num_max_tokens_per_rank):
     rank_id(rank_id), num_rank_ids(num_rank_ids), num_scaleup_ranks_per_domain(num_scaleup_ranks_per_domain),
     num_channels(num_channels), num_region_bytes(num_region_bytes), peers(num_rank_ids), connected(num_rank_ids, 0),
     remote_agent_names(num_rank_ids), connect_epoch(num_rank_ids, 0), known_agent_names(num_rank_ids) {
     EP_HOST_ASSERT(0 <= rank_id and rank_id < num_rank_ids and num_rank_ids <= topology::kNumMaxRankIds);
     EP_HOST_ASSERT(num_scaleup_ranks_per_domain >= 1 and num_rank_ids % num_scaleup_ranks_per_domain == 0);
     EP_HOST_ASSERT(2 <= num_channels and num_channels <= 64);
+    int64_t rx_queue_len = 0;
+    if (num_rank_ids > num_scaleup_ranks_per_domain) {
+        // One data queue pair can hold both dispatch and combine completions until the next dispatch.
+        // Four receive WQEs keep the following send queue aligned to a 64-byte basic block.
+        // UCX rounds the depth up to a power of two and uses a 16-bit receive producer index.
+        constexpr int64_t kMaxRxQueueLen = 32768;
+        rx_queue_len = num_max_tokens_per_rank > 0 ?
+            std::max<int64_t>(4, 2LL * num_max_tokens_per_rank) : kMaxRxQueueLen;
+        EP_HOST_ASSERT(rx_queue_len <= kMaxRxQueueLen and
+                       "num_max_tokens_per_rank exceeds the UCX receive queue capacity");
+    }
     CUDA_RUNTIME_CHECK(cudaGetDevice(&device_id));
     CUdevice device;
     CUDA_DRIVER_CHECK(lazy_cuDeviceGet(&device, device_id));
@@ -139,8 +151,8 @@ NIXLEPContext::NIXLEPContext(const std::string& agent_name, const int& rank_id, 
     init_params["ucx_num_device_channels"] = std::to_string(num_channels);
     init_params["ucx_error_handling_mode"] = "none";
     init_params["num_workers"] = "1";
-    if (num_rank_ids > num_scaleup_ranks_per_domain)
-        init_params["engine_config"] = "RC_GDA_RX_QUEUE_LEN=32768";
+    if (rx_queue_len > 0)
+        init_params["engine_config"] = "RC_GDA_RX_QUEUE_LEN=" + std::to_string(rx_queue_len);
     NIXL_CHECK(state->agent->createBackend("UCX", init_params, state->backend));
     state->extra_params.backends.push_back(state->backend);
 

@@ -135,8 +135,12 @@ class ElasticBuffer {
     struct AFDState {
         int num_attention_ranks;
         int64_t slot_stride;
+        bool hybrid_worker_only;
+        int mode;
+        uint32_t live_domains;
         topology::ScaleupMask live_mask;
         torch::Tensor topology_tensor;
+        torch::Tensor hybrid_ffn_ranks;
     };
     std::optional<AFDState> afd;
 
@@ -322,14 +326,17 @@ public:
     // with one stream-ordered copy (after the transport's view swap when peers changed). Membership: see `topology.cuh`
 
 private:
-    void initialize_afd(const topology::ScaleupMask& live_positions,
+    void initialize_afd(int mode, uint32_t live_domains, const topology::ScaleupMask& live_positions,
                         const std::vector<int>& attention_ranks, const std::vector<int>& ffn_ranks) {
         EP_HOST_ASSERT(afd_role and not afd and not adaptive_num_channels_per_sm and "AFD membership is configured once before dispatch");
         EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
                        "Configure AFD outside CUDA graph capture");
+        const bool hybrid = mode == topology::kModeHybrid;
         EP_HOST_ASSERT(not attention_ranks.empty() and not ffn_ranks.empty() and
-                       attention_ranks.size() + ffn_ranks.size() == static_cast<size_t>(live_positions.popc()) and
-                       "AFD needs both roles covering one NVLink domain");
+                       attention_ranks.size() + ffn_ranks.size() == static_cast<size_t>(__builtin_popcount(live_domains) * live_positions.popc()) and
+                       "AFD roles must cover the full live topology");
+        EP_HOST_ASSERT(not hybrid or afd_slots <= 2);
+        EP_HOST_ASSERT(not hybrid or afd_slots == 1 or nixl_context->num_channels >= 2 * afd_slots);
         EP_HOST_ASSERT(num_experts_per_rank > 0 and num_topk > 0 and num_topk <= 32 and "Invalid AFD expert or top-k count");
         EP_HOST_ASSERT(hidden > 0 and hidden <= jit::device_runtime->get_num_smem_bytes() / sizeof(nv_bfloat16) and
                        hidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0 and "Invalid AFD hidden size for BF16 combine");
@@ -340,44 +347,74 @@ private:
         EP_HOST_ASSERT(num_zero_copy_bytes == 0 and "AFD supports ordinary-copy buffers");
 
         topology::AFDTopology device_topology{};
-        auto live_mask = topology::ScaleupMask{};
-        const auto add_role = [&](const std::vector<int>& ranks, topology::ScaleupMask& role_mask) {
-            for (int rid : ranks) {
-                EP_HOST_ASSERT(rid >= 0 and rid / max_num_scaleup_ranks == scaleout_rank_idx and
-                               nixl_context->is_connected(rid) and "AFD ranks must be connected in one NVLink domain");
+        topology::ScaleupMask attention_rails{};
+        std::vector<bool> seen(max_num_scaleout_ranks * max_num_scaleup_ranks);
+        for (const auto* ranks: {&attention_ranks, &ffn_ranks}) {
+            auto& role_mask = ranks == &attention_ranks ? device_topology.attention_mask : device_topology.ffn_mask;
+            for (const int rid : *ranks) {
+                EP_HOST_ASSERT(rid >= 0 and static_cast<size_t>(rid) < seen.size());
+                const int domain = rid / max_num_scaleup_ranks;
                 const int pos = rid % max_num_scaleup_ranks;
-                EP_HOST_ASSERT(live_positions.test(pos) and not live_mask.test(pos) and
-                               "Each live AFD rank must belong to exactly one role");
-                const uint64_t bit = 1ull << (pos % 64);
-                live_mask.words[pos / 64] |= bit;
-                role_mask.words[pos / 64] |= bit;
+                EP_HOST_ASSERT(((live_domains >> domain) & 1u) and live_positions.test(pos) and
+                               nixl_context->is_connected(rid) and "AFD ranks must be live and connected");
+                EP_HOST_ASSERT(not seen[rid] and "Each AFD rank must belong to exactly one role");
+                seen[rid] = true;
+                if (not hybrid)
+                    role_mask.words[pos / 64] |= 1ull << (pos % 64);
+                if (ranks == &attention_ranks)
+                    attention_rails.words[pos / 64] |= 1ull << (pos % 64);
             }
-        };
-        add_role(attention_ranks, device_topology.attention_mask);
-        add_role(ffn_ranks, device_topology.ffn_mask);
-        const auto role = device_topology.attention_mask.test(scaleup_rank_idx) ? AFDRole::Attention : AFDRole::FFN;
-        EP_HOST_ASSERT(live_mask.test(scaleup_rank_idx) and afd_role == role and "Local AFD role must match bootstrap");
+        }
+        const auto self_id = topology::rank_id(scaleout_rank_idx, scaleup_rank_idx, max_num_scaleup_ranks);
+        const auto role = std::find(attention_ranks.begin(), attention_ranks.end(), self_id) != attention_ranks.end()
+            ? AFDRole::Attention : AFDRole::FFN;
+        EP_HOST_ASSERT(seen[self_id] and afd_role == role and "Local AFD role must match bootstrap");
         device_topology.num_ffn_ranks = static_cast<int>(ffn_ranks.size());
-        for (int i = 0; i < device_topology.num_ffn_ranks; ++i)
-            device_topology.ffn_ranks[i] = ffn_ranks[i] % max_num_scaleup_ranks;
+        torch::Tensor hybrid_ffn_ranks;
+        if (hybrid) {
+            const int width = live_positions.bound();
+            std::vector<int> owners;
+            owners.reserve(ffn_ranks.size());
+            for (const int rid: ffn_ranks)
+                owners.push_back((rid / max_num_scaleup_ranks) * width + rid % max_num_scaleup_ranks);
+            hybrid_ffn_ranks = torch::empty({static_cast<int64_t>(owners.size())}, topology_tensor.options().dtype(torch::kInt));
+            CUDA_RUNTIME_CHECK(cudaMemcpy(hybrid_ffn_ranks.data_ptr(), owners.data(), owners.size() * sizeof(int), cudaMemcpyHostToDevice));
+            device_topology.hybrid_ffn_ranks = hybrid_ffn_ranks.data_ptr<int>();
+        } else {
+            for (int i = 0; i < device_topology.num_ffn_ranks; ++i)
+                device_topology.ffn_ranks[i] = ffn_ranks[i] % max_num_scaleup_ranks;
+        }
 
         const auto workspace_extent = static_cast<uint8_t*>(buffer) - static_cast<uint8_t*>(workspace);
         device_topology.inbox_offset = workspace_extent;
         device_topology.workspace_stride = workspace_bytes();
         device_topology.num_slots = afd_slots;
+        // A rail with no source attention rank never carries forwarding traffic. Its workers only receive dispatch rows.
+        int64_t hybrid_worker_extent = 0;
+        if (hybrid) {
+            for (int i = 0; i < topology::kNumScaleupMaskWords; ++i)
+                device_topology.hybrid_worker_only.words[i] = live_positions.words[i] & ~attention_rails.words[i];
+            hybrid_worker_extent = calculate_buffer_slot_size(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank, hidden,
+                num_topk, use_fp8_dispatch, allow_multiple_reduction, AFDRole::FFN,
+                max_num_scaleout_ranks * max_num_scaleup_ranks, ffn_ranks.size());
+        }
+        device_topology.hybrid_worker_stride = hybrid_worker_extent;
         for (const auto role : {AFDRole::Attention, AFDRole::FFN}) {
             const auto& ranks = role == AFDRole::Attention ? attention_ranks : ffn_ranks;
             const auto extent = calculate_buffer_slot_size(max_num_scaleout_ranks, max_num_scaleup_ranks, num_max_tokens_per_rank, hidden,
                                                       num_topk, use_fp8_dispatch, allow_multiple_reduction, role,
-                                                      attention_ranks.size(), ffn_ranks.size());
+                                                      attention_ranks.size(), ffn_ranks.size(), hybrid);
             EP_HOST_ASSERT(extent <= (INT64_MAX - workspace_extent) / afd_slots);
             if (role == AFDRole::Attention) device_topology.reply_stride = extent;
             else device_topology.dispatch_stride = extent;
             for (int i = 0; i < static_cast<int>(ranks.size()); ++i) {
                 const int rid = ranks[i];
                 EP_HOST_ASSERT(i == 0 or ranks[i - 1] < rid);
-                device_topology.role_index[rid % max_num_scaleup_ranks] = i;
-                EP_HOST_ASSERT(nixl_context->registered_bytes(rid) >= static_cast<uint64_t>(workspace_extent + extent * afd_slots) and
+                if (not hybrid)
+                    device_topology.role_index[rid % max_num_scaleup_ranks] = i;
+                const auto peer_extent = device_topology.hybrid_worker_only.test(rid % max_num_scaleup_ranks) ? hybrid_worker_extent : extent;
+                EP_HOST_ASSERT(peer_extent <= (INT64_MAX - workspace_extent) / afd_slots);
+                EP_HOST_ASSERT(nixl_context->registered_bytes(rid) >= static_cast<uint64_t>(workspace_extent + peer_extent * afd_slots) and
                                "Destination registration is too small for its AFD role");
             }
         }
@@ -388,9 +425,12 @@ private:
             for (int slot = 0; slot < afd_slots; ++slot)
                 reply_streams.push_back(acquire_reply_stream());
         }
-        const auto slot_stride = role == AFDRole::Attention ? device_topology.reply_stride : device_topology.dispatch_stride;
+        const bool hybrid_worker_only = device_topology.hybrid_worker_only.test(scaleup_rank_idx);
+        const auto slot_stride = hybrid_worker_only ? device_topology.hybrid_worker_stride :
+            role == AFDRole::Attention ? device_topology.reply_stride : device_topology.dispatch_stride;
         afd.emplace(AFDState{static_cast<int>(attention_ranks.size()), static_cast<int64_t>(slot_stride),
-                              live_mask, std::move(descriptor)});
+                             hybrid_worker_only, mode, live_domains, live_positions,
+                             std::move(descriptor), std::move(hybrid_ffn_ranks)});
     }
 
 public:
@@ -413,13 +453,10 @@ public:
                        "Direct mode needs one flat NVLink team (exactly one live NVLink domain)");
         EP_HOST_ASSERT(2 <= num_active_sms and num_active_sms <= topology::get_num_launch_sms() and num_active_sms % 2 == 0);
         // Peer registration extents become available after the cohort connects.
-        const bool has_afd_membership = not attention_ranks.empty() or not ffn_ranks.empty();
-        if (has_afd_membership or afd)
-            EP_HOST_ASSERT(mode == topology::kModeDirect and scaleout_mask == (1u << scaleout_rank_idx) and
-                           "AFD needs one NVLink domain");
-        if (has_afd_membership)
-            initialize_afd(scaleup_mask, attention_ranks, ffn_ranks);
+        if (not attention_ranks.empty() or not ffn_ranks.empty())
+            initialize_afd(mode, scaleout_mask, scaleup_mask, attention_ranks, ffn_ranks);
         if (afd) {
+            EP_HOST_ASSERT(mode == afd->mode and scaleout_mask == afd->live_domains and "AFD topology is fixed");
             for (int i = 0; i < topology::kNumScaleupMaskWords; ++i)
                 EP_HOST_ASSERT(scaleup_mask.words[i] == afd->live_mask.words[i] and "AFD membership is fixed");
         }
@@ -762,10 +799,12 @@ public:
                                          const int& num_max_tokens_per_rank, const int& hidden,
                                          int num_topk, const bool& use_fp8_dispatch,
                                          const bool& allow_multiple_reduction, std::optional<AFDRole> role = std::nullopt,
-                                         int max_attention = 0, int max_ffn = 0) {
+                                         int max_attention = 0, int max_ffn = 0, bool reserve_hybrid_relay = false) {
         if (role.has_value()) {
-            EP_HOST_ASSERT(max_attention > 0 and max_attention <= topology::kNumMaxScaleupRanksCap and
-                           max_ffn > 0 and max_ffn <= topology::kNumMaxScaleupRanksCap);
+            const int64_t max_num_ranks = static_cast<int64_t>(max_num_scaleout_ranks) * max_num_scaleup_ranks;
+            EP_HOST_ASSERT(0 < max_num_ranks and max_num_ranks <= topology::kNumMaxRankIds and
+                           max_attention > 0 and max_attention <= max_num_ranks and
+                           max_ffn > 0 and max_ffn <= max_num_ranks);
             EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_topk > 0 and num_topk <= 32);
             EP_HOST_ASSERT(hidden > 0 and hidden % 256 == 0 and hidden <= std::numeric_limits<int>::max() / 4 and "Invalid AFD hidden size");
         }
@@ -780,7 +819,7 @@ public:
         // Shared receive regions and two send buffers, aligned to 2 MB
         const auto [num_shared_bytes, num_dispatch_send_bytes, num_combine_send_bytes] = get_buffer_arena(
             num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks,
-            role, max_attention, max_ffn);
+            reserve_hybrid_relay ? std::nullopt : role, max_attention, max_ffn);
         return math::align(num_shared_bytes + num_dispatch_send_bytes + num_combine_send_bytes, kNumAlignmentBytes);
     }
 
@@ -977,23 +1016,28 @@ public:
     CombineResult combine_send(const torch::Tensor& x, const torch::Tensor& src_metadata,
                                const torch::Tensor& psum_num_recv_tokens_per_scaleup_rank,
                                bool recv_count_is_exact, int num_max_tokens_per_rank, int num_sms,
-                               bool use_expanded_layout = false, int num_expanded_tokens = 0, int slot = 0) const {
+                               bool use_expanded_layout, int num_expanded_tokens, int slot,
+                               const std::optional<torch::Tensor>& token_metadata_at_forward,
+                               const std::optional<torch::Tensor>& channel_linked_list) const {
         require_afd_role(AFDRole::FFN);
         EP_HOST_ASSERT((not use_expanded_layout or (x.dim() == 2 and x.size(0) == num_expanded_tokens)) and
                        "Expanded AFD replies must match the dispatch row allocation");
         return combine_internal(
             x, std::nullopt, std::nullopt, std::nullopt, src_metadata, std::nullopt,
-            psum_num_recv_tokens_per_scaleup_rank, std::nullopt, std::nullopt, recv_count_is_exact,
+            psum_num_recv_tokens_per_scaleup_rank, token_metadata_at_forward, channel_linked_list, recv_count_is_exact,
             num_max_tokens_per_rank, num_sms, std::nullopt, std::nullopt, false, false, use_expanded_layout, kSend, slot);
     }
 
     CombineResult combine_recv(const torch::Tensor& combined_topk_idx, const std::optional<torch::Tensor>& bias_0,
                                const std::optional<torch::Tensor>& bias_1, int num_max_tokens_per_rank, int num_sms,
-                               bool use_expanded_layout = false, int slot = 0) const {
+                               bool use_expanded_layout, int slot,
+                               const std::optional<torch::Tensor>& token_metadata_at_forward,
+                               const std::optional<torch::Tensor>& channel_linked_list) const {
         require_afd_role(AFDRole::Attention);
         return combine_internal(
-            std::nullopt, std::nullopt, bias_0, bias_1, std::nullopt, combined_topk_idx, std::nullopt, std::nullopt,
-            std::nullopt, false, num_max_tokens_per_rank, num_sms, std::nullopt, std::nullopt, afd_slots > 1, false, use_expanded_layout, kRecv, slot);
+            std::nullopt, std::nullopt, bias_0, bias_1, std::nullopt, combined_topk_idx, std::nullopt, token_metadata_at_forward,
+            channel_linked_list, false, num_max_tokens_per_rank, num_sms, std::nullopt, std::nullopt, afd_slots > 1, false,
+            use_expanded_layout, kRecv, slot);
     }
 
 private:
@@ -1035,6 +1079,7 @@ private:
         EP_HOST_ASSERT(topology_host.is_participant() and
                        "This rank is outside the live world of the topology descriptor (see `stage_topology`)");
         const auto& topo = topology_host;
+        const bool afd_hybrid = afd and topo.mode == topology::kModeHybrid;
 
         if (zero_copy) {
             EP_HOST_ASSERT(zc.reserved and "Zero copy needs an arena: construct with `num_zero_copy_slots > 0`");
@@ -1144,6 +1189,21 @@ private:
         // All new tensor allocations should happen after this
         const auto compute_stream = stream_control_prologue(comm_stream, previous_event, allocate_on_comm_stream, async_with_compute_stream);
 
+        // The attention reply stream may still own this slot's arena and CQ credits.
+        if (afd_hybrid and is_send and afd_slots > 1) {
+            const auto& reply_stream = reply_streams[slot];
+            cudaStreamCaptureStatus comm_capture;
+            CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(comm_stream, &comm_capture));
+            if (comm_capture == cudaStreamCaptureStatusActive) {
+                cudaStreamCaptureStatus reply_capture;
+                CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(reply_stream, &reply_capture));
+                // The first dispatch for this slot must join its reply stream before recording a dependency on it.
+                if (reply_capture == cudaStreamCaptureStatusNone)
+                    stream_wait(reply_stream, comm_stream);
+            }
+            stream_wait(comm_stream, reply_stream);
+        }
+
         // Handle tensors: capacity storage (the maximum world, the whole launch grid) handed back as live-shaped views;
         // the expert-indexed ones have the fixed slot count of this rank in every world
         const auto int_options = at::TensorOptions(torch::kCUDA).dtype(torch::kInt);
@@ -1209,7 +1269,7 @@ private:
         const auto max_forward_metadata_rows = max_linked_list_len - num_max_channels + static_cast<int64_t>(num_max_channels) *
             layout::ForwardMetadataLayout<>{static_cast<int>(max_num_scaleout_ranks), 0, static_cast<int>(num_topk)}.num_footer_rows();
         auto token_metadata_at_forward = std::optional<torch::Tensor>();
-        if (direction == kFused)
+        if (direction == kFused or afd_hybrid)
             token_metadata_at_forward = alloc_flat(
                 max_forward_metadata_rows * forward_metadata.num_dims(),
                 static_cast<int64_t>(num_channels) * forward_metadata.num_words_per_channel(),
@@ -1219,7 +1279,7 @@ private:
         // Per-scaleup-peer-per-channel linked list
         // `[i, j, k]` means: from channel i from scaleup peer k, the j-th token's index in the combine's input
         auto channel_linked_list = std::optional<torch::Tensor>();
-        if (direction == kFused)
+        if (direction == kFused or afd_hybrid)
             channel_linked_list = alloc_flat(
                 // Index 0 of the list means the starting item
                 max_linked_list_len * max_num_scaleup_ranks,
@@ -1237,7 +1297,11 @@ private:
 
         // Check buffer size
         int64_t num_dispatch_send_bytes = 0, num_combine_send_bytes = 0;
-        if (not afd) {
+        if (afd_hybrid and afd->hybrid_worker_only) {
+            const auto token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
+            const auto recv_bytes = afd_inbox_bytes(token_layout.get_num_bytes<false, int64_t>(), max_num_ranks, num_max_tokens_per_rank);
+            EP_HOST_ASSERT(recv_bytes <= num_buffer_bytes and "Worker dispatch arena is too small");
+        } else if (not afd or afd_hybrid) {
             const auto [num_shared_bytes, dispatch_bytes, combine_bytes] = get_buffer_arena(
                 num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_dispatch_send_bytes = dispatch_bytes;
@@ -1294,7 +1358,8 @@ private:
                         num_hidden_bytes,
                         num_sf_packs, sf_token_stride, sf_hidden_stride,
                         num_experts_per_rank, num_topk, expert_alignment,
-                        buffer, math::advance_ptr(buffer, num_buffer_bytes - num_dispatch_send_bytes - num_combine_send_bytes),
+                        buffer, afd_hybrid and afd->hybrid_worker_only ? buffer :
+                            math::advance_ptr(buffer, num_buffer_bytes - num_dispatch_send_bytes - num_combine_send_bytes),
                         workspace, mapped_host_workspace,
                         get_topology_ptr(),
                         max_num_scaleout_ranks, max_num_scaleup_ranks,
@@ -1309,16 +1374,25 @@ private:
                         zc_count_matrix_ptr, zero_copy ? zc.count_row_stride : 0, zero_copy ? zc.count_matrix_rows : 0,
                         zero_copy ? slot : 0,
                         resolve_dynamic_take(),
-                        comm_stream, direction);
+                        comm_stream, afd_hybrid ? kAFDHybrid : direction);
 
         if (is_send) {
             stream_control_before_epilogue(comm_stream, previous_event_before_epilogue);
+            // An attention relay has no receive rows but its linked-list footer still consumes and clears the scale-up tails.
+            if (afd_hybrid)
+                launch_dispatch_copy_epilogue(buffer, workspace, psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
+                    psum_num_recv_tokens_per_expert.data_ptr<int>(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                    channel_linked_list_ptr, num_unaligned_recv_tokens_per_expert_ptr, 0, max_num_scaleup_ranks,
+                    num_max_tokens_per_rank, 0, 0, num_hidden_bytes, num_sf_packs, 0, 0, num_experts_per_rank, num_topk, 1,
+                    get_topology_ptr(), jit::device_runtime->get_num_sms(), num_smem_bytes, num_channels_per_sm,
+                    false, false, false, comm_stream);
             const auto event = stream_control_epilogue(comm_stream,
                 {x, sf, topk_idx, topk_weights, copied_topk_idx, psum_num_recv_tokens_per_scaleup_rank,
-                 psum_num_recv_tokens_per_expert, num_unaligned_recv_tokens_per_expert},
+                 psum_num_recv_tokens_per_expert, num_unaligned_recv_tokens_per_expert,
+                 token_metadata_at_forward, channel_linked_list},
                 compute_stream, allocate_on_comm_stream, async_with_compute_stream);
             return {std::nullopt, std::nullopt, std::nullopt, std::nullopt, copied_topk_idx, 0, 0, {},
-                    std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, event};
+                    std::nullopt, std::nullopt, std::nullopt, std::nullopt, token_metadata_at_forward, channel_linked_list, event};
         }
 
         // Received token counters
@@ -1492,7 +1566,7 @@ private:
                                       jit::device_runtime->get_num_smem_bytes(),
                                       num_channels_per_sm,
                                       do_expand, do_zero_padding, zero_copy,
-                                      comm_stream, is_recv);
+                                      comm_stream, is_recv and not afd_hybrid, is_recv and afd_hybrid);
 
         // Stream control
         const auto event = stream_control_epilogue(comm_stream,
@@ -1557,6 +1631,7 @@ private:
         EP_HOST_ASSERT(topology_host.is_participant() and
                        "This rank is outside the live world of the topology descriptor (see `stage_topology`)");
         const auto& topo = topology_host;
+        const bool afd_hybrid = afd and topo.mode == topology::kModeHybrid;
 
         // Check data
         EP_HOST_ASSERT(num_experts_per_rank > 0 and "Combine needs `num_experts_per_rank` at buffer construction");
@@ -1626,7 +1701,7 @@ private:
 
         // Check buffer size
         int64_t num_combine_send_bytes = 0;
-        if (not afd) {
+        if (not afd or (afd_hybrid and not afd->hybrid_worker_only)) {
             const auto [num_shared_bytes, num_dispatch_send_bytes, combine_bytes] = get_buffer_arena(
                 num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, max_num_scaleout_ranks, max_num_scaleup_ranks);
             num_combine_send_bytes = combine_bytes;
@@ -1635,7 +1710,7 @@ private:
         }
 
         EP_HOST_ASSERT(adaptive_num_channels_per_sm.has_value() and "Combine before any dispatch");
-        if (direction == kFused) {
+        if (direction == kFused or afd_hybrid) {
             EP_HOST_ASSERT(token_metadata_at_forward and channel_linked_list);
             // The forwarding metadata of the dispatch handle is used by regular EP.
             const auto [num_channels, d1, d2] = get_shape<3>(*token_metadata_at_forward);
@@ -1663,7 +1738,8 @@ private:
             get_data_ptr<int>(psum_num_recv_tokens_per_scaleup_rank),
             get_data_ptr<int>(token_metadata_at_forward),
             get_data_ptr<int>(channel_linked_list),
-            buffer, math::advance_ptr(buffer, num_buffer_bytes - num_combine_send_bytes), workspace,
+            buffer, afd_hybrid and afd->hybrid_worker_only ? buffer :
+                math::advance_ptr(buffer, num_buffer_bytes - num_combine_send_bytes), workspace,
             get_topology_ptr(),
             recv_count_is_exact or is_recv ? num_reduced_tokens : -1, num_max_tokens_per_rank,
             hidden, num_experts_per_rank, num_topk,
@@ -1673,11 +1749,11 @@ private:
             jit::device_runtime->get_num_smem_bytes(),
             use_expanded_layout, allow_multiple_reduction,
             resolve_dynamic_take(),
-            comm_stream, direction);
+            comm_stream, afd_hybrid ? kAFDHybrid : direction);
         if (is_send) {
             stream_control_before_epilogue(comm_stream, previous_event_before_epilogue);
             const auto event = stream_control_epilogue(comm_stream,
-                {x, src_metadata, psum_num_recv_tokens_per_scaleup_rank},
+                {x, src_metadata, psum_num_recv_tokens_per_scaleup_rank, token_metadata_at_forward, channel_linked_list},
                 compute_stream, allocate_on_comm_stream, async_with_compute_stream);
             return {std::nullopt, std::nullopt, event};
         }
@@ -1713,7 +1789,7 @@ private:
                                        *adaptive_num_channels_per_sm,
                                        nixl_context->num_channels,
                                        use_expanded_layout, allow_multiple_reduction,
-                                       comm_stream, direction);
+                                       comm_stream, afd_hybrid ? kAFDHybrid : direction);
 
         // Stream control
         const auto event = stream_control_epilogue(comm_stream,
@@ -1769,13 +1845,23 @@ static void register_apis(pybind11::module_& m) {
         .def("dispatch_send", &ElasticBuffer::dispatch_send)
         .def("dispatch_recv", &ElasticBuffer::dispatch_recv)
         .def("combine", &ElasticBuffer::combine)
-        .def("combine_send", &ElasticBuffer::combine_send)
-        .def("combine_recv", &ElasticBuffer::combine_recv);
+        .def("combine_send", &ElasticBuffer::combine_send,
+             pybind11::arg("x"), pybind11::arg("src_metadata"), pybind11::arg("psum_num_recv_tokens_per_scaleup_rank"),
+             pybind11::arg("recv_count_is_exact"), pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_sms"),
+             pybind11::arg("use_expanded_layout"), pybind11::arg("num_expanded_tokens"), pybind11::arg("slot"),
+             pybind11::arg("token_metadata_at_forward") = pybind11::none(), pybind11::arg("channel_linked_list") = pybind11::none())
+        .def("combine_recv", &ElasticBuffer::combine_recv,
+             pybind11::arg("combined_topk_idx"), pybind11::arg("bias_0"), pybind11::arg("bias_1"),
+             pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_sms"), pybind11::arg("use_expanded_layout"), pybind11::arg("slot"),
+             pybind11::arg("token_metadata_at_forward") = pybind11::none(), pybind11::arg("channel_linked_list") = pybind11::none());
     m.def("calculate_elastic_buffer_slot_size", [](int domains, int positions, int capacity, int hidden,
                                               int topk, bool fp8, bool multiple_reduction) {
         return ElasticBuffer::calculate_buffer_slot_size(domains, positions, capacity, hidden, topk, fp8, multiple_reduction);
     });
-    m.def("calculate_elastic_buffer_slot_size", &ElasticBuffer::calculate_buffer_slot_size);
+    m.def("calculate_elastic_buffer_slot_size", &ElasticBuffer::calculate_buffer_slot_size,
+          pybind11::arg("domains"), pybind11::arg("positions"), pybind11::arg("capacity"), pybind11::arg("hidden"),
+          pybind11::arg("topk"), pybind11::arg("fp8"), pybind11::arg("multiple_reduction"), pybind11::arg("role"),
+          pybind11::arg("max_attention"), pybind11::arg("max_ffn"), pybind11::arg("reserve_hybrid_relay") = false);
     m.def("calculate_zero_copy_arena_size", &ElasticBuffer::calculate_zero_copy_arena_size);
     m.def("get_elastic_buffer_alignment", [=]() {
         return ElasticBuffer::kNumAlignmentBytes;

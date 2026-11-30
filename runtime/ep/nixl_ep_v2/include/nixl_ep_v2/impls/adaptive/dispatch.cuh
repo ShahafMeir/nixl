@@ -121,14 +121,14 @@ adaptive_dispatch_impl(
     EP_DEVICE_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks and num_scaleup_ranks <= kNumMaxScaleupRanks);
     EP_DEVICE_ASSERT(num_active_sms <= kNumLaunchSMs and num_active_sms % 2 == 0);
     EP_DEVICE_ASSERT(topo.is_participant() and "A rank outside the live world must not launch");
-    if constexpr (kDirection != kFused)
+    if constexpr (kDirection == kSend || kDirection == kRecv)
         topo.scaleup_mask = kDirection == kSend ? topo.afd->ffn_mask : topo.afd->attention_mask;
 
     // Direct mode (MNNVL): one flat NVLink team, i.e. exactly one live domain in the topology descriptor (`EPTopology`),
     // whatever its index: its bound `num_scaleout_ranks` may exceed 1, so ranks, experts and tokens keep their global
     // numbering and the NVLink peer of a rank is its position `rank % num_scaleup_ranks`. The data warps write straight
     // into the peers' scale-up buffers instead of staging through the scale-out send buffer and the forward warps
-    const bool is_direct = kDirection != kFused || topo.mode == topology::kModeDirect;
+    const bool is_direct = kDirection == kFused ? topo.mode == topology::kModeDirect : kDirection != kAFDHybrid;
     EP_DEVICE_ASSERT(not is_direct or topo.num_live_scaleout_ranks() == 1);
     const bool zc = kZeroCopy and is_direct;   // zero copy in place; hybrid under `kZeroCopy` = the staged arms
     if constexpr (kZeroCopy)
@@ -192,13 +192,14 @@ adaptive_dispatch_impl(
 
     // QP 0 carries notify traffic; logical data channels share the remaining QPs.
     const int warp_in_sm_idx = (warp_idx - kNumNotifyWarps) % kNumChannelsPerSM;
-    const auto nixl_channel_idx = warp_idx < kNumNotifyWarps ? comm::get_nixl_notify_channel_idx() :
-        comm::get_nixl_channel_idx(sm_idx, warp_in_sm_idx, num_active_sms, ctx.num_channels);
+    const auto channel_range = hybrid_channel_range<kDirection>(topo, ctx, workspace);
+    const auto nixl_channel_idx = channel_range.first + (warp_idx < kNumNotifyWarps ? comm::get_nixl_notify_channel_idx() :
+        comm::get_nixl_channel_idx(sm_idx, warp_in_sm_idx, num_active_sms, channel_range.count));
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
 
     if (not is_direct)
         comm::replenish_cq_rq<kNumNotifyWarps, kNumScaleoutWarps, kNumMaxScaleupRanks>(
-            transport, topo, sm_idx, warp_idx, lane_idx);
+            transport, topo, sm_idx, warp_idx, lane_idx, channel_range.count);
 
     // Entry synchronisation. Direct mode without zero copy: per-peer ready/arrived signalling instead of the two full-team
     // barriers (`comm::kPeerReadyWord`): SM 0 publishes our READY now, every remote write below sits behind its writer's acquire
@@ -210,7 +211,7 @@ adaptive_dispatch_impl(
             comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(transport, workspace_layout, topo, sm_idx, thread_idx);
     } else if (not zc) {
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
-            transport, workspace_layout, topo, sm_idx, thread_idx);
+            transport, workspace_layout, topo, sm_idx, thread_idx, true, true, channel_range.first);
     }
     EP_PROFILE_STAMP(workspace_layout, 1);
 
@@ -226,8 +227,10 @@ adaptive_dispatch_impl(
         token_layout, num_scaleup_ranks, num_scaleout_ranks * num_max_tokens_per_rank, buffer);
     auto scaleout_send_buffer = layout::BufferLayout<false>(
         token_layout, 1, num_max_tokens_per_rank, send_buffer);
+    const bool worker_only = kDirection == kAFDHybrid and topo.afd->hybrid_worker_only.test(scaleup_rank_idx);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
-        token_layout, num_scaleout_ranks, num_channels * num_max_tokens_per_channel, scaleup_buffer.get_buffer_end_ptr());
+        token_layout, num_scaleout_ranks, worker_only ? 0 : num_channels * num_max_tokens_per_channel,
+        worker_only ? buffer : scaleup_buffer.get_buffer_end_ptr());
 
     // Init TMA for scale-out and forward warps
     ptx::arrival_phase phase = 0;
@@ -1161,13 +1164,15 @@ adaptive_dispatch_impl(
     } else if (warp_idx < kNumNotifyWarps + kNumScaleoutWarps) {
         const int scaleout_warp_idx = warp_idx - kNumNotifyWarps;
         const int channel_idx = comm::cross_sm_warp_idx(sm_idx, scaleout_warp_idx, num_active_sms);
-        scaleout_recv_buffer = scaleout_recv_buffer.get_rank_buffer(scaleout_rank_idx);
-        scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
+        if (not worker_only)
+            scaleout_recv_buffer = scaleout_recv_buffer.get_rank_buffer(scaleout_rank_idx)
+                .get_channel_buffer(channel_idx, num_max_tokens_per_channel);
         // How many records this channel sends to each domain (lane `d`): the channel's last put to a domain rings the
         // doorbell of its deferred puts (the receiver learns the final count from the notify exchange)
         int stored_num_records_to_domain = 0;
         for (int token_idx = channel_idx; token_idx < num_tokens; token_idx += num_channels) {
-            const auto dst_expert_idx = lane_idx < kNumTopk ? static_cast<int>(__ldg(topk_idx + token_idx * kNumTopk + lane_idx)) : -1;
+            const auto dst_expert_idx = lane_idx < kNumTopk ?
+                physical_expert<kDirection, kNumExpertsPerRank>(topo, __ldg(topk_idx + token_idx * kNumTopk + lane_idx)) : -1;
             const bool live = dst_expert_idx >= 0 and is_expert_owner_live(dst_expert_idx);
             const auto domain_mask = ptx::reduce_or(live ? (1u << (dst_expert_idx / num_experts_per_scaleout)) : 0u);
             stored_num_records_to_domain += (domain_mask >> lane_idx) & 1;
@@ -1223,12 +1228,14 @@ adaptive_dispatch_impl(
             int stored_dst_scaleout_rank_idx = -1;
             if (lane_idx < kNumTopk) {
                 const auto uncasted_dst_expert_idx = __ldg(topk_idx + token_idx * kNumTopk + lane_idx);
-                const auto dst_expert_idx = static_cast<int>(uncasted_dst_expert_idx);
+                const auto dst_expert_idx = physical_expert<kDirection, kNumExpertsPerRank>(topo, uncasted_dst_expert_idx);
                 stored_dst_scaleout_rank_idx = dst_expert_idx >= 0 and is_expert_owner_live(dst_expert_idx) ?
                     dst_expert_idx / num_experts_per_scaleout : -1;
                 tma_buffer.get_topk_idx_ptr()[lane_idx] = dst_expert_idx;
                 if (topk_weights != nullptr)
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = __ldg(topk_weights + token_idx * kNumTopk + lane_idx);
+                else if constexpr (kDirection == kAFDHybrid)
+                    tma_buffer.get_topk_weights_ptr()[lane_idx] = 1.0f;
                 if (copied_topk_idx != nullptr)
                     copied_topk_idx[token_idx * kNumTopk + lane_idx] = uncasted_dst_expert_idx;
             }
@@ -1328,7 +1335,11 @@ adaptive_dispatch_impl(
     } else {
         const int forward_warp_idx = warp_idx - (kNumNotifyWarps + kNumScaleoutWarps);
         const int channel_idx = comm::cross_sm_warp_idx(sm_idx, forward_warp_idx, num_active_sms);
-        scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
+        int slot = 0;
+        if constexpr (kDirection == kAFDHybrid)
+            slot = hybrid_slot_index(*topo.afd, ctx, workspace);
+        if (not worker_only)
+            scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
         scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
         // This channel's forwarding metadata (`layout::ForwardMetadataLayout`: one row per forwarded token, then the footer)
@@ -1404,6 +1415,7 @@ adaptive_dispatch_impl(
             });
             if (ready_mask == 0)
                 continue;   // Every remaining domain turned out complete (its count arrived and was consumed)
+            EP_DEVICE_ASSERT(not worker_only and "A worker-only position has no same-position sources");
 
             // Pick next rank in round-robin
             const auto offset = (recv_scaleout_rank_idx + 1) % num_scaleout_ranks;
@@ -1479,9 +1491,17 @@ adaptive_dispatch_impl(
 
                 // Issue TMAs
                 if (stored_dst_slot_idx >= 0) {
-                    const auto dst_ptr = transport.get_p2p_ptr(
-                        scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                        scaleup_peer_id(stored_dst_scaleup_rank_idx));
+                    const auto peer = scaleup_peer_id(stored_dst_scaleup_rank_idx);
+                    void* dst_ptr;
+                    if constexpr (kDirection == kAFDHybrid) {
+                        const auto offset = hybrid_slot_offset(*topo.afd, slot, stored_dst_scaleup_rank_idx) +
+                            scaleup_rank_idx * scaleup_buffer.get_num_bytes_per_rank() +
+                            stored_dst_slot_idx * scaleup_buffer.get_num_bytes_per_token();
+                        dst_ptr = afd_inbox_record(transport, topo, peer, offset);
+                    } else {
+                        dst_ptr = transport.get_p2p_ptr(
+                            scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(), peer);
+                    }
                     EP_DEVICE_ASSERT(dst_ptr != nullptr and "A scale-up peer is not reachable with stores");
                     ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
                     ptx::tma_store_commit();

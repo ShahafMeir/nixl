@@ -38,7 +38,7 @@ template <bool kDoExpand, bool kDoZeroPadding, bool kZeroCopy,
           int kNumSMs, int kNumChannelsPerSM, int kNumWarps,
           int kNumHiddenBytes, int kNumSFPacks,
           int kNumExpertsPerRank, int kNumTopk, int kExpertAlignment,
-          bool kAFD = false, int kNumThreads = kNumWarps * 32>
+          bool kAFD = false, bool kHybridAFD = false, int kNumThreads = kNumWarps * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
 dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             int* psum_num_recv_tokens_per_scaleup_rank,
@@ -102,7 +102,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
 #endif
 
     // No CPU sync: read the actual compact count after the receive kernel has completed.
-    const bool check_bounds = kAFD and kDoExpand and num_recv_tokens < 0;
+    const bool check_bounds = (kAFD or kHybridAFD) and kDoExpand and num_recv_tokens < 0;
     if (num_recv_tokens < 0)
         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[num_max_scaleup_ranks];
     if (check_bounds) {

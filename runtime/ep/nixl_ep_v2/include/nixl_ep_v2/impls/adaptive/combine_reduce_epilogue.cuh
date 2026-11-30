@@ -60,7 +60,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int num_channels = kNumChannelsPerSM * topo.num_active_sms;
     // Fixed expert slots per rank: the live expert count follows the live rank count
     const int num_experts_per_rank = kNumExpertsPerRank;
-    const int reply_ranks = kDirection == kFused ? num_scaleup_ranks : topo.afd->num_ffn_ranks;
+    constexpr bool kDirectAFD = kDirection == kSend or kDirection == kRecv;
+    const int reply_ranks = kDirectAFD ? topo.afd->num_ffn_ranks : num_scaleup_ranks;
     const bool use_scaleup_rank_layout = kAllowMultipleReduction and reply_ranks <= kNumTopk;
     const int num_tokens_in_scaleup_layout = use_scaleup_rank_layout ? reply_ranks : kNumTopk;
 
@@ -68,7 +69,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     //   hybrid: the scale-out receive rows, indexed by the scale-out rank (domain) owning the expert
     //   direct: the scale-up rows (the direct receive buffer), indexed by the POSITION of the rank owning the expert
     //           (the one live domain need not be domain 0, so an owner's global rank is not its position)
-    const bool is_direct = kDirection != kFused || topo.mode == topology::kModeDirect;
+    const bool is_direct = kDirectAFD or (kDirection == kFused and topo.mode == topology::kModeDirect);
     const int num_reduce_ranks = is_direct ? reply_ranks : num_scaleout_ranks;
     const bool use_rank_layout = kAllowMultipleReduction and num_reduce_ranks <= kNumTopk;
     const int num_tokens_in_layout = use_rank_layout ? num_reduce_ranks : kNumTopk;
@@ -312,9 +313,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const int warps_per_fw_channel = 1 + (kNumWarps * kNumSMs - 1 - fw_logical_channel) / num_channels;
     const int token_stride = warps_per_fw_channel * num_channels;
     const auto ctx = nixl::load_context(topo.transport);
-    const int rx_nixl_channel = comm::get_nixl_channel_idx(
+    const auto channel_range = hybrid_channel_range<kDirection>(topo, ctx, workspace);
+    const int rx_nixl_channel = channel_range.first + comm::get_nixl_channel_idx(
         fw_logical_channel % topo.num_active_sms, fw_logical_channel / topo.num_active_sms,
-        topo.num_active_sms, kNumNixlChannels);
+        topo.num_active_sms, kDirection == kAFDHybrid ? channel_range.count : kNumNixlChannels);
     const nixl::NIXLTransport completion_transport(ctx, rx_nixl_channel);
     const int peer_id = topology::rank_id(lane_idx, topo.scaleup_rank_idx, num_max_scaleup_ranks);
 

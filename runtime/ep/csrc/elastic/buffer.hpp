@@ -112,6 +112,13 @@ class ElasticBuffer {
     } zc;
     int64_t num_zero_copy_bytes = 0;
 
+    void check_rdma_token_capacity(const int call_capacity) const {
+        // A graph captured in direct mode can replay with multiple live domains.
+        EP_HOST_ASSERT((max_num_scaleout_ranks == 1 or num_max_tokens_per_rank <= 0 or
+                        call_capacity <= num_max_tokens_per_rank) and
+                       "The call's num_max_tokens_per_rank exceeds the configured RDMA token capacity");
+    }
+
 public:
     // The 2 MB unit of the workspace, the GPU buffer and the size functions (`get_elastic_buffer_alignment`)
     static constexpr int64_t kNumAlignmentBytes = 2097152;
@@ -167,7 +174,8 @@ public:
         const int rank_id = topology::rank_id(scaleout_rank_idx, scaleup_rank_idx, max_num_scaleup_ranks);
         this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
             agent_name_prefix + "_" + std::to_string(rank_id), rank_id, max_num_scaleout_ranks * max_num_scaleup_ranks,
-            max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes + num_zero_copy_bytes, num_nixl_channels);
+            max_num_scaleup_ranks, num_workspace_bytes + num_buffer_bytes + num_zero_copy_bytes, num_nixl_channels,
+            this->num_max_tokens_per_rank);
         workspace = this->nixl_context->region_base;
 
         // Topology descriptor (`EPTopology`); its `mode` follows the live domains: the Python layer derives it for every world it stages
@@ -721,6 +729,7 @@ public:
              const bool& zero_copy, const int& zero_copy_slot) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
+        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         // Zero padding only makes sense with expand mode
         EP_HOST_ASSERT(not do_zero_padding or do_expand);
@@ -1186,6 +1195,7 @@ public:
             const bool& use_expanded_layout) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
+        check_rdma_token_capacity(num_max_tokens_per_rank);
 
         EP_HOST_ASSERT(topology_host.is_participant() and
                        "This rank is outside the live world of the topology descriptor (see `stage_topology`)");

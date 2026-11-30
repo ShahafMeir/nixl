@@ -68,6 +68,8 @@ static void __instantiate_kernels() {
     auto hybrid_reduce_expanded = &combine_reduce_epilogue_impl<true, false, 148, 16, 7, 64, 7168, 4, 8, 2000000000ll, kAFDHybrid>;
     (void) hybrid_dispatch; (void) hybrid_dispatch_fp8; (void) hybrid_combine; (void) hybrid_combine_expanded;
     (void) hybrid_reduce; (void) hybrid_reduce_expanded;
+    auto copy_hybrid = &dispatch_copy_epilogue_impl<true, false, false, 148, 7, 16, 7168, 56, 4, 8, 128, false, true>;
+    (void) copy_hybrid;
     auto p8 = reinterpret_cast<void*>(&adaptive_dispatch_impl<false, false, 26, 4, 7, 32, 128, 14336, 0, 1, 8, 1, 2000000000ll>);
     auto p9 = reinterpret_cast<void*>(&adaptive_combine_impl<false, true, 26, 7, 32, 128, 7168, 1, 8, 2000000000ll>);
     // FP8 wire at hidden 7168 (56 SF packs): top-6 (top-8 is `pf` above)

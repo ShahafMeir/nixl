@@ -27,7 +27,8 @@ from nixl.runtime import ep  # type: ignore[attr-defined]
 
 ATTENTION = (0, 1, 2, 4, 5)
 WORKERS = (3, 6, 7)
-CAPACITY = 4
+BUCKET = 4
+CAPACITY = 8
 HIDDEN = 512
 TOPK = 3
 EXPERTS_PER_FFN = 4
@@ -37,11 +38,11 @@ OPTIONS = {"do_expand": True, "expert_alignment": ALIGNMENT}
 
 
 def inputs(ordinal, phase, fp8, device, empty_relay):
-    n = 0 if empty_relay and ATTENTION[ordinal] == 4 else CAPACITY
+    n = 0 if empty_relay and ATTENTION[ordinal] == 4 else BUCKET
     tokens = torch.arange(n, device=device)
     channels = torch.arange(HIDDEN, device=device)
     x = (channels + tokens[:, None] + ordinal + phase) % 5 - 2
-    x[:, 0] = ordinal * CAPACITY + tokens - 10
+    x[:, 0] = ordinal * BUCKET + tokens - 10
     x = x.to(torch.float8_e4m3fn if fp8 else torch.bfloat16)
     blocks = torch.arange(HIDDEN // SCALE_BLOCK, device=device)
     scales = (1 + (blocks + 2 * tokens[:, None] + ordinal + phase) % 4).float() / 8
@@ -161,7 +162,7 @@ def check_compact(output, sources, rank, fp8):
     count = handle.num_recv_tokens_device.item()
     assert count == len(x)
     assert not handle.recv_count_is_exact and not handle.num_recv_tokens_per_expert_list
-    assert len(rows) == CAPACITY * len(ATTENTION)
+    assert len(rows) == BUCKET * len(ATTENTION)
     assert local_ids.shape == weights.shape == (len(rows), TOPK)
     order = rows[:count, 0].float().argsort()
     actual = {
@@ -194,14 +195,21 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
         if attention:
             x, sf, routes, weights = source
             handle, _ = buf.dispatch_send(
-                (x, sf) if fp8 else x, routes, weights, **options
+                (x, sf) if fp8 else x,
+                routes,
+                weights,
+                num_max_tokens_per_rank=BUCKET,
+                **options,
             )
             result, _, done = buf.combine_recv(handle)
             if done.event is not None:
                 done.current_stream_wait()
             return result
         payload, local_ids, weights, handle, _ = buf.dispatch_recv(
-            with_weights=True, do_cpu_sync=False, **options
+            with_weights=True,
+            do_cpu_sync=False,
+            num_max_tokens_per_rank=BUCKET,
+            **options,
         )
         rows, scales = payload if fp8 else (payload, None)
         values = decode(rows, scales)

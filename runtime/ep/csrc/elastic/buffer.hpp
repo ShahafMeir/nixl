@@ -1566,7 +1566,7 @@ private:
                                       jit::device_runtime->get_num_smem_bytes(),
                                       num_channels_per_sm,
                                       do_expand, do_zero_padding, zero_copy,
-                                      comm_stream, is_recv and not afd_hybrid);
+                                      comm_stream, is_recv and not afd_hybrid, is_recv and afd_hybrid);
 
         // Stream control
         const auto event = stream_control_epilogue(comm_stream,

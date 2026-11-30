@@ -102,13 +102,16 @@ def run_case(buf, rank, group, device, expert_stream, case, serialized):
         for lane in range(2):
             slot = lane if slots == 2 else 0
             if attention:
-                handle, _ = buf.dispatch_send(*inputs[lane], slot=slot)
+                handle, _ = buf.dispatch_send(
+                    *inputs[lane], slot=slot, num_max_tokens_per_rank=EXTENTS[lane]
+                )
                 out, _, done = buf.combine_recv(handle)
                 item = out, done
             else:
                 rows, ids, _, handle, _ = buf.dispatch_recv(
-                    slot=slot, do_cpu_sync=False
+                    slot=slot, do_cpu_sync=False, num_max_tokens_per_rank=EXTENTS[lane]
                 )
+                assert len(rows) == len(ATTENTION) * EXTENTS[lane]
                 received_counts.append(handle.num_recv_tokens_device)
                 n = counts[lane][worker]
                 expert_stream.wait_stream(stream)

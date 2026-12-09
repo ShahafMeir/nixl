@@ -29,8 +29,10 @@ finish_afd_exchange(const nixl::NIXLTransport &transport,
         const int peer = topology::scaleup_peer<kMaxPositions>(topo, pos);
         auto *expected = workspace.get_peer_barrier_expected_ptr(peer);
         const int64_t next = *expected + 1;
-        comm::peer_signal_wait_rt<kTimeout, kTag>(
-            workspace, topo, pos, peer, next, kDirection == kRecv);
+        // Dispatch count writers acquire every FFN's READY before the last CTA signals ARRIVED.
+        if constexpr (not kDispatch or kDirection != kSend)
+            comm::peer_signal_wait_rt<kTimeout, kTag>(
+                workspace, topo, pos, peer, next, kDirection == kRecv);
         if constexpr (kDirection == kSend) {
             transport.red_add_rel(
                 workspace.get_peer_barrier_signal_ptr(transport.ctx.world_rank), int64_t{1}, peer);

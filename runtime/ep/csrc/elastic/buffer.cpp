@@ -885,9 +885,11 @@ buffer::dispatch(const torch::Tensor& x,
 
     // Ready and clean host workspace for this round
     const auto host_workspace_layout = layout::WorkspaceLayout(host_workspace);
-    std::fill_n(host_workspace_layout.get_scaleup_rank_count_ptr<false>(), topo.num_scaleup_ranks, 0);
-    std::fill_n(host_workspace_layout.get_scaleup_expert_count_ptr<false>(), num_local_experts, 0);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (do_cpu_sync) {
+        std::fill_n(host_workspace_layout.get_scaleup_rank_count_ptr<false>(), topo.num_scaleup_ranks, 0);
+        std::fill_n(host_workspace_layout.get_scaleup_expert_count_ptr<false>(), num_local_experts, 0);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
 
     // Keep queued tensor storage alive if dispatch unwinds before returning its handle.
     const int exceptions_on_entry = std::uncaught_exceptions();

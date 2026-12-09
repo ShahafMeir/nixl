@@ -168,6 +168,20 @@ def run(rank, layout, fp8):
         }
         token_bytes = ep.ElasticBuffer.get_buffer_size_hint(**options)
         assert ARENA_ALIGNMENT < token_bytes < union
+        if fp8 and role == ep.AFDRole.FFN:
+            # The wire row has separately 32-byte-aligned scale and routing metadata sections.
+            scale_bytes = HIDDEN // SCALE_BLOCK * 4
+            metadata_bytes = (3 * TOPK + 1) * 4
+            row_bytes = (
+                HIDDEN + ((scale_bytes + 31) // 32 + (metadata_bytes + 31) // 32) * 32
+            )
+            arena_bytes = row_bytes * CAPACITY * len(attention)
+            assert (
+                token_bytes
+                == (arena_bytes + ARENA_ALIGNMENT - 1)
+                // ARENA_ALIGNMENT
+                * ARENA_ALIGNMENT
+            )
         construction = {
             **options,
             "num_experts_per_rank": EXPERTS_PER_FFN,

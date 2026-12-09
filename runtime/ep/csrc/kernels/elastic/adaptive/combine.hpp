@@ -99,7 +99,8 @@ static void launch_combine(void* x,
     const int num_warps = direct_only ? std::min<int>(num_smem_bytes / token_layout.get_num_bytes<true>(), 32) : 2 * num_channels_per_sm;
     EP_HOST_ASSERT(num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
                    "The combine block's per-warp token buffers exceed the available shared memory");
-    EP_HOST_ASSERT(num_max_scaleup_ranks <= num_warps * 32 and
+    const bool direct_recv = direct_only and direction == kRecv;
+    EP_HOST_ASSERT((direct_recv or num_max_scaleup_ranks <= num_warps * 32) and
                    "The combine block has fewer threads than the declared scale-up positions: "
                    "use a smaller hidden dimension or declare fewer scale-up positions");
 
@@ -124,7 +125,7 @@ static void launch_combine(void* x,
         .num_reduced_tokens = num_reduced_tokens,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)
+        .launch_args = direct_recv ? jit::LaunchArgs(1, 32) : jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)
     };
     const auto code = CombineRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_combine", code);

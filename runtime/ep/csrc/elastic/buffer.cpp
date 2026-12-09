@@ -1292,7 +1292,7 @@ buffer::combine(const torch::Tensor& x,
 
     // Combine pushed data
     stream_control_before_epilogue(previous_event_before_epilogue);
-    if (direction != kSend) {
+    if (direction != kSend and (direction != kRecv or hybrid_afd or num_combined_tokens > 0)) {
         launch_combine_reduce_epilogue(combined_x.data_ptr(),
                                        combined_topk_idx.data_ptr<topk_idx_t>(),
                                        token_result_imm_completions ?

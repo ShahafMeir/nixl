@@ -87,6 +87,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         uint32_t reduce_valid_mask;
     };
     const auto preprocess_token = [&](const int token_idx) -> TokenIndices {
+        if (is_direct and kDirection == kRecv and kAllowMultipleReduction and reply_ranks == 1) {
+            const auto expert = lane_idx < kNumTopk ? combined_topk_idx[token_idx * kNumTopk + lane_idx] : -1;
+            return {0, ptx::gather(expert >= 0 and expert < kNumExpertsPerRank) ? 1u : 0u};
+        }
         // NOTES: the "destination rank" here is the rank owning the expert: its domain (hybrid) or its position (direct)
         int stored_dst_rank_idx = -1, owner = -1;
         EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");

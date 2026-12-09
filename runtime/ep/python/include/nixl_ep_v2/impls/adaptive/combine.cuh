@@ -42,7 +42,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                       const int num_max_tokens_per_rank) {
     nixl::require_gpu_rdma<not kDirectOnly>();
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= topology::kNumMaxScaleupRanksCap, "Too many scale-up ranks");
-    EP_STATIC_ASSERT(kNumLaunchSMs % 2 == 0, "The adaptive grid is launched in clusters of two");
+    EP_STATIC_ASSERT((kDirectOnly and kDirection == kRecv) or kNumLaunchSMs % 2 == 0, "The adaptive grid is launched in clusters of two");
     EP_STATIC_ASSERT(kDirectOnly or (kNumScaleupWarps == kNumChannelsPerSM and kNumForwardWarps == kNumChannelsPerSM and
                                     kNumWarps == kNumScaleupWarps + kNumForwardWarps),
                      "Hybrid combine requires one scale-up and one forward warp per channel");
@@ -90,9 +90,29 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Workspaces
     const auto workspace_layout = layout::WorkspaceLayout(ctx.local_base);
 
+    if (is_direct and kDirection == kRecv) {
+        if (sm_idx == 0 and warp_idx == 0) {
+            const auto transport = nixl::NIXLTransport(ctx, 0);
+            comm::peer_ready_publish_rt<32, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, sm_idx, lane_idx, [](int) { return true; });
+            __syncwarp();
+            finish_afd_exchange<kRecv, false, kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, lane_idx);
+            cudaTriggerProgrammaticLaunchCompletion();
+            EP_PROFILE_STAMP(ctx.local_base, CombineMainEnd);
+        }
+        return;
+    }
+
     // We should assign the real number of received tokens if without CPU sync
     if (num_reduced_tokens < 0)
         num_reduced_tokens = __ldg(psum_num_recv_tokens_per_scaleup_rank + kNumMaxScaleupRanks);
+
+    // With fewer rows than CTAs the static schedule gives one row to each of the first CTAs.
+    const int participating_ctas = is_direct and kDirection == kSend ?
+        min(kNumLaunchSMs, max(1, num_reduced_tokens)) : kNumLaunchSMs;
+    if (sm_idx >= participating_ctas)
+        return;
 
     // Token layouts
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
@@ -115,7 +135,8 @@ adaptive_combine_impl(nv_bfloat16* x,
     // Init TMA for scale-up and forward warps
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-    if (ptx::elect_one_sync())
+    const bool issue_tma = is_direct and kDirection == kSend ? lane_idx == 0 : ptx::elect_one_sync();
+    if (issue_tma)
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
     __syncwarp();
 
@@ -128,7 +149,7 @@ adaptive_combine_impl(nv_bfloat16* x,
     const auto transport = nixl::NIXLTransport(ctx, nixl_channel_idx);
     const bool separate_buffer = kDirection == kFused and scaleup_buffer.base == buffer.separate;
     if (is_direct) {
-        if constexpr (kDirection != kSend) {
+        if constexpr (kDirection == kFused) {
             comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
                 transport, workspace_layout, topo, sm_idx, thread_idx, [&](int peer) {
                     return not comm::skip_combine_ready(workspace_layout, peer, separate_buffer);
@@ -240,8 +261,8 @@ adaptive_combine_impl(nv_bfloat16* x,
                 __syncwarp();
             }
 
-            // Every lane acquires before any arm can issue the row's remote TMA stores.
-            acquire_ready(position_of(src_rank_idx));
+            if (kDirection != kSend or issue_tma)
+                acquire_ready(position_of(src_rank_idx));
 
             // 3 cases:
             //  - no expand + no reduce, or expand + no reduce
@@ -255,7 +276,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                     token_idx_in_tensor = ptx::exchange(stored_topk_slot_idx, ptx::get_master_lane_idx(reduce_valid_mask));
 
                 // No reduce
-                if (ptx::elect_one_sync()) {
+                if (issue_tma) {
                     const auto load_ptr =
                         math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
                     ptx::tma_store_wait();
@@ -271,7 +292,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                 reduce_topk_into_smem(stored_topk_slot_idx, reduce_valid_mask);
 
                 // Issue TMA stores
-                if (ptx::elect_one_sync()) {
+                if (issue_tma) {
                     ptx::tma_store_1d(master_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(), kNumHiddenBytes);
                     ptx::tma_store_commit();
                 }
@@ -285,7 +306,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                         const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
                         const auto token_buffer =
                             peer_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
-                        if (ptx::elect_one_sync()) {
+                        if (issue_tma) {
                             ptx::tma_store_wait();
                             ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
@@ -317,7 +338,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         // Every row store completes before the grid arrival; only the last block exchanges ARRIVED.
         constexpr int kEndBarrierIndex = 1;
         const bool is_last = comm::direct_grid_arrive<kNumThreads, kEndBarrierIndex>(
-            workspace_layout.get_direct_grid_counter_ptr(), kNumLaunchSMs);
+            workspace_layout.get_direct_grid_counter_ptr(), participating_ctas);
         if (is_last and warp_idx == 0) {
             // Every data warp has finished claiming; reset before publishing ARRIVED.
             if (lane_idx == 0)

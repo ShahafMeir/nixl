@@ -304,15 +304,21 @@ adaptive_dispatch_impl(
         end_sequence_done = true;
     };
 
+    const bool direct_send = is_direct and kDirection == kSend;
+    const int count_ranks = direct_send ? topo.afd->num_ffn_ranks : (direct_recv ? num_scaleup_ranks : num_ranks);
+    const int count_sources = direct_recv ? topo.afd->num_attention_ranks : num_ranks;
+    const int count_experts = (direct_send ? count_ranks : count_sources) * num_experts_per_rank;
     const auto count_tokens = [&](int num_count_warps) {
         if constexpr (kDirection == kRecv)
             return;  // FFNs still publish zero counts and relay incoming tokens.
         auto rank_count = reinterpret_cast<int*>(smem);
-        auto expert_count = rank_count + num_ranks;
+        auto expert_count = rank_count + count_ranks;
         for (int i = sm_idx * num_count_warps + warp_idx; i < num_tokens; i += num_count_warps * kNumLaunchSMs) {
-            const auto dst_expert_idx = lane_idx < kNumTopk ?
+            const auto expert = lane_idx < kNumTopk ? __ldg(topk_idx + i * kNumTopk + lane_idx) : -1;
+            const int dst_expert_idx = direct_send ?
+                (expert >= 0 and expert < count_experts ? static_cast<int>(expert) : -1) :
                 topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, kDirection == kSend>(
-                    topo, static_cast<int>(__ldg(topk_idx + i * kNumTopk + lane_idx))) : -1;
+                    topo, static_cast<int>(expert));
             if (dst_expert_idx >= 0)
                 atomicAdd_block(expert_count + dst_expert_idx, 1);
             const auto dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
@@ -331,18 +337,23 @@ adaptive_dispatch_impl(
         // Assign shared memory
         constexpr int kNumRankExpertElems = layout::get_num_notify_smem_bytes(
             kNumMaxRanks, kNumMaxRanks * kNumExpertsPerRank, kNumNotifyThreads, 0) / sizeof(int);
-        const int num_reduction_entries = num_ranks + num_experts + (is_direct ? 0 : num_channels * num_scaleout_ranks);
+        const int num_reduction_entries = count_ranks + count_experts + (is_direct ? 0 : num_channels * num_scaleout_ranks);
         const auto rank_expert_count = math::advance_ptr<int>(smem, 0);
 
         // Clean initial counts
         // NOTES: if you want to change the order of different warp roles, please take care of the `thread_idx`
-        int *rank_count = rank_expert_count, *expert_count = rank_expert_count + num_ranks;
-        #pragma unroll
-        for (int i = 0; i < kNumRankExpertElems / kNumNotifyThreads; ++ i)
-            rank_expert_count[i * kNumNotifyThreads + thread_idx] = 0;
-        if (not is_direct)
-            for (int i = kNumRankExpertElems + thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
+        int *rank_count = rank_expert_count, *expert_count = rank_expert_count + count_ranks;
+        if (direct_send) {
+            for (int i = thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
                 rank_expert_count[i] = 0;
+        } else if (not direct_recv) {
+            #pragma unroll
+            for (int i = 0; i < kNumRankExpertElems / kNumNotifyThreads; ++ i)
+                rank_expert_count[i * kNumNotifyThreads + thread_idx] = 0;
+            if (not is_direct)
+                for (int i = kNumRankExpertElems + thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
+                    rank_expert_count[i] = 0;
+        }
         // Zero-copy sends need the counts first, so data warps help; fallback keeps count/send overlap.
         if (use_zero_copy)
             ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
@@ -433,20 +444,23 @@ adaptive_dispatch_impl(
                                 topology::scaleup_peer<kNumMaxScaleupRanks>(topo, peer_pos));
                         }
                     } else {
-                        for (int i = thread_idx; i < num_scaleup_ranks; i += kNumNotifyThreads) {
-                            if (not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
+                        const int destinations = direct_send ? count_ranks : num_scaleup_ranks;
+                        for (int i = thread_idx; i < destinations; i += kNumNotifyThreads) {
+                            const int pos = direct_send ? position_of(topo.afd->ffn_extent_ranks[i]) : i;
+                            if (not direct_send and not topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, pos))
                                 continue;
-                            acquire_ready(i);
+                            acquire_ready(pos);
+                            const int index = direct_send ? i : scaleout_rank_idx * num_scaleup_ranks + i;
                             transport.put_value<int64_t>(workspace_layout.get_scaleup_rank_count_ptr<false>() + scaleup_rank_idx,
-                                static_cast<int64_t>(rank_count[scaleout_rank_idx * num_scaleup_ranks + i]),
-                                topology::scaleup_peer<kNumMaxScaleupRanks>(topo, i));
+                                static_cast<int64_t>(rank_count[index]), topology::scaleup_peer<kNumMaxScaleupRanks>(topo, pos));
                         }
                     }
                     __syncwarp();
 
                     const auto acquire_expert_count_destination = [&](int i) -> std::pair<int64_t*, int> {
-                        const int dst_rank = i / num_experts_per_rank;
-                        if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
+                        const int owner = i / num_experts_per_rank;
+                        const int dst_rank = direct_send ? topo.afd->ffn_extent_ranks[owner] : owner;
+                        if (not direct_send and not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
                             return {nullptr, -1};
                         const int dst_pos = position_of(dst_rank);
                         acquire_ready(dst_pos);
@@ -456,12 +470,12 @@ adaptive_dispatch_impl(
                     };
                     // Even slots keep each 16-byte pair aligned and within one destination rank.
                     if (num_tokens > 0 and not use_zero_copy and kNumExpertsPerRank % 2 == 0) {
-                        for (int i = 2 * thread_idx; i < num_experts; i += 2 * kNumNotifyThreads) {
+                        for (int i = 2 * thread_idx; i < count_experts; i += 2 * kNumNotifyThreads) {
                             if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
                                 transport.put_value(reinterpret_cast<longlong2*>(dst), make_longlong2(expert_count[i], expert_count[i + 1]), peer);
                         }
                     } else {
-                        for (int i = thread_idx; i < num_experts; i += kNumNotifyThreads) {
+                        for (int i = thread_idx; i < count_experts; i += kNumNotifyThreads) {
                             if (const auto [dst, peer] = acquire_expert_count_destination(i); dst != nullptr)
                                 transport.put_value(dst, static_cast<int64_t>(expert_count[i]), peer);
                         }
@@ -512,22 +526,28 @@ adaptive_dispatch_impl(
                         num_unaligned_recv_tokens_per_expert[i] = 0;
                     return;
                 }
-                // Wait for rank and expert count: `num_scaleup_ranks` rank slots (writer = position `i`), then the
-                // `num_experts` expert slots (writer = the rank index owning expert `i - num_scaleup_ranks`)
+                // Rank prefixes use physical positions. Direct AFD packs expert counts by Attention source
+                // in shared memory while the wire slots keep their physical rank indices.
                 const auto start_clock = clock64();
-                for (int i = thread_idx; i < num_scaleup_ranks + num_experts; i += kNumNotifyThreads) {
+                for (int i = thread_idx; i < num_scaleup_ranks + count_experts; i += kNumNotifyThreads) {
                     const bool is_rank_slot = i < num_scaleup_ranks;
                     const int expert_slot = i - num_scaleup_ranks;
                     if (use_zero_copy and is_rank_slot and topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
                         continue;
+                    int wire_slot = i;
+                    if (direct_recv and not is_rank_slot) {
+                        const int pos = topo.afd->attention_positions[expert_slot / num_experts_per_rank];
+                        wire_slot = num_scaleup_ranks + (scaleout_rank_idx * num_scaleup_ranks + pos) *
+                                    num_experts_per_rank + expert_slot % num_experts_per_rank;
+                    }
                     const bool active = is_rank_slot ? topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i)
-                                                     : topology::is_rank_active<kNumMaxScaleupRanks>(topo, expert_slot / num_experts_per_rank);
+                                                     : direct_recv or topology::is_rank_active<kNumMaxScaleupRanks>(topo, expert_slot / num_experts_per_rank);
                     int* smem_dst = is_rank_slot ? rank_count + i : expert_count + expert_slot;
                     if (not active) {
                         *smem_dst = 0;
                         continue;
                     }
-                    const auto slot_ptr = workspace_layout.get_scaleup_count_ptr<false>(i, num_scaleup_ranks);
+                    const auto slot_ptr = workspace_layout.get_scaleup_count_ptr<false>(wire_slot, num_scaleup_ranks);
                     comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
                         // NOTES: the global memory type has 64 bits
                         const auto count = static_cast<int>(ptx::ld_volatile<int64_t>(slot_ptr));
@@ -551,7 +571,7 @@ adaptive_dispatch_impl(
                 // Reduce expert count and add stats
                 for (int i = thread_idx; i < num_experts_per_rank; i += kNumNotifyThreads) {
                     int sum = 0;
-                    for (int j = 0; j < num_ranks; ++ j)
+                    for (int j = 0; j < count_sources; ++ j)
                         sum += expert_count[j * num_experts_per_rank + i];
 
                     // Write unaligned count before aligning
@@ -712,8 +732,7 @@ adaptive_dispatch_impl(
 
             // Do prefix sum by the warps of the first SM
             // NOTES: we may have fast implementation with `cub::BlockScan`, but it is too heavy to use
-            // NOTES: in direct mode the rank counts are in position space (the first `num_scaleup_ranks` entries of
-            // `rank_count`) and `expert_count` still points at `rank_expert_count + num_ranks`
+            // In direct mode the rank prefix has one entry per scale-up position.
             const auto do_psum = [=](const int* count, int* out, const int n, const int is_exclusive) {
                 int psum = 0;
                 for (int i = 0; i < math::ceil_div(n + is_exclusive, 32); ++ i) {

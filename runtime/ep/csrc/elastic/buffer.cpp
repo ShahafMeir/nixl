@@ -340,6 +340,8 @@ buffer::make_afd_topology(const topology::EPTopology &next,
             auto &mask = attention ? descriptor.attention_mask : descriptor.ffn_mask;
             mask.words[pos / 64] |= uint64_t{1} << (pos % 64);
             descriptor.role_index[pos] = static_cast<int>(i);
+            if (attention)
+                descriptor.attention_positions[i] = pos;
         }
     }
     return descriptor;
@@ -931,7 +933,7 @@ buffer::dispatch(const torch::Tensor& x,
                     do_cpu_sync,
                     zero_copy,
                     comm_stream,
-                    direction);
+                    direction, afd_topology_host.num_attention_ranks);
 
     if (direction == kSend and not hybrid_afd) {
         const auto event = stream_control_epilogue(

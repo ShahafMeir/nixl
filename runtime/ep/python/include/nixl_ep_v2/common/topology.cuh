@@ -77,7 +77,7 @@ struct CompletionUsageState {
 // AFD endpoints share the active positions; logical experts are assigned to FFNs in roster order.
 struct AFDTopology {
     int num_attention_ranks, num_ffn_ranks;
-    int role_index[kNumMaxScaleupRanksCap];
+    int role_index[kNumMaxScaleupRanksCap], attention_positions[kNumMaxScaleupRanksCap];
     ScaleupMask attention_mask, ffn_mask;
     int ffn_extent_ranks[kNumMaxRanksCap];
 };

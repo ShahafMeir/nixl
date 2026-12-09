@@ -60,7 +60,7 @@ adaptive_dispatch_impl(
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= topology::kNumMaxScaleupRanksCap, "Too many scale-up ranks");
     EP_STATIC_ASSERT(kNumMaxScaleoutRanks <= kNumNotifyThreads, "kNumMaxScaleoutRanks must be less than kNumNotifyThreads");
     EP_STATIC_ASSERT(kNumScaleoutWarps == kNumChannelsPerSM and kNumForwardWarps == kNumChannelsPerSM, "The channel indices assume one scale-out and one forward warp per channel");
-    EP_STATIC_ASSERT(kNumLaunchSMs % 2 == 0, "The adaptive grid is launched in clusters of two");
+    EP_STATIC_ASSERT((kDirection == kRecv and kNumMaxScaleoutRanks == 1) or kNumLaunchSMs % 2 == 0, "The adaptive grid is launched in clusters of two");
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads, "Insufficient threads to clean the sender counters");
     EP_STATIC_ASSERT(kNumTopk <= 32, "Insufficient lanes for top-k selections");
 
@@ -70,6 +70,9 @@ adaptive_dispatch_impl(
 
     topo.check_launch();
     const bool is_direct = kNumMaxScaleoutRanks == 1 or topo.mode == topology::kModeDirect;
+    const bool direct_recv = is_direct and kDirection == kRecv;
+    if (direct_recv and sm_idx != 0)
+        return;
     if (is_direct and kDirection != kFused) {
         topo.scaleup_mask = kDirection == kSend ? topo.afd->ffn_mask : topo.afd->attention_mask;
     }
@@ -133,10 +136,7 @@ adaptive_dispatch_impl(
     const bool small_capacity = num_max_tokens_per_rank <= kNumMaxSeparateCombineTokens;
     const bool small_batch = num_tokens <= kNumMaxSeparateCombineTokens;
     if (is_direct) {
-        if constexpr (kDirection == kRecv) {
-            comm::peer_ready_publish_rt<kNumThreads, kNumMaxScaleupRanks>(
-                transport, workspace_layout, topo, sm_idx, thread_idx, [](int) { return true; });
-        } else if constexpr (kDirection == kFused) {
+        if constexpr (kDirection == kFused) {
             // With a small declared capacity every rank's batch is small and none can take zero
             // copy.
             const int flags = (kZeroCopy ? comm::kZeroCopyEligible : 0) |
@@ -154,6 +154,18 @@ adaptive_dispatch_impl(
         comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
             ctx, workspace_layout, topo, sm_idx, thread_idx, kNumMaxScaleoutRanks > 1);
     EP_PROFILE_STAMP(ctx.local_base, DispatchEntryBarrier);
+
+    // One warp handles the handshake while the notify warps collect the FFNs' incoming counts.
+    if (direct_recv and warp_idx >= kNumNotifyWarps) {
+        if (warp_idx == kNumNotifyWarps) {
+            comm::peer_ready_publish_rt<32, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, sm_idx, lane_idx, [](int) { return true; });
+            __syncwarp();
+            finish_afd_exchange<kRecv, true, kNumTimeoutCycles, comm::kDirectDispatchTag, kNumMaxScaleupRanks>(
+                transport, workspace_layout, topo, lane_idx);
+        }
+        return;
+    }
 
     // Every peer must select the same protocol, including mixed local batch sizes.
     bool use_zero_copy = false;
@@ -456,9 +468,10 @@ adaptive_dispatch_impl(
                     }
                 }
                 // Zero-copy data waits for these bases, so notify must finish before joining the block's arrival.
-                if (not use_zero_copy)
-                    end_sequence();
-                else {
+                if (not use_zero_copy) {
+                    if (not direct_recv)
+                        end_sequence();
+                } else {
                     // Finish reading outgoing counts before reusing shared memory for incoming counts.
                     ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
                     for (int dst = thread_idx; dst < num_scaleup_ranks; dst += kNumNotifyThreads) {
@@ -1223,7 +1236,7 @@ adaptive_dispatch_impl(
     }
 
     if (is_direct) {
-        if (not end_sequence_done)
+        if (not direct_recv and not end_sequence_done)
             end_sequence();
         EP_PROFILE_STAMP(ctx.local_base, DispatchFinalBarrier);
         return;

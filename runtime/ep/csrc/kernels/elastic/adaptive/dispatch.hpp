@@ -170,7 +170,7 @@ static void launch_dispatch(void* x, void* sf,
                             const layout::ZeroCopyDispatch& zero_copy,
                             const at::cuda::CUDAStream &stream,
                             Direction direction = kFused) {
-    // Notify warps, then the scale-out and forward warps: each channel owns one warp of each kind
+    const bool direct_recv = direction == kRecv and num_max_scaleout_ranks == 1;
     const int num_threads = (kNumNotifyWarps + 2 * num_channels_per_sm) * 32;
 
     // Generate, build and launch
@@ -197,7 +197,10 @@ static void launch_dispatch(void* x, void* sf,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .zero_copy = zero_copy,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)};
+        .launch_args = direct_recv ?
+            jit::LaunchArgs(1, (kNumNotifyWarps + 1) * 32,
+                            layout::get_num_notify_smem_bytes(num_max_scaleup_ranks, num_max_scaleup_ranks * num_experts_per_rank, kNumNotifyWarps * 32, 0)) :
+            jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)};
     const auto code = DispatchRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_dispatch", code);
     DispatchRuntime::launch(runtime, args, stream);
